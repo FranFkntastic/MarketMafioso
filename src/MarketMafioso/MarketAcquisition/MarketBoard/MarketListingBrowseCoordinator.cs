@@ -7,6 +7,10 @@ namespace MarketMafioso.MarketAcquisition.MarketBoard;
 
 internal sealed class MarketListingBrowseCoordinator
 {
+    // The search driver is a latched per-call step machine (close stale listings, reset mode, submit once, open the
+    // exact result, then observe the owned browse), so each local step is re-checked promptly instead of every 500ms.
+    private static readonly TimeSpan ActiveSearchPollInterval = TimeSpan.FromMilliseconds(100);
+
     private readonly Func<
         uint,
         string?,
@@ -97,7 +101,7 @@ internal sealed class MarketListingBrowseCoordinator
     private MarketBoardItemSearchResult AdvanceSearch()
     {
         var result = searchDriver(itemId, itemName, intent, previousOperationId);
-        nextPollUtc = DateTimeOffset.UtcNow + TimeSpan.FromMilliseconds(500);
+        nextPollUtc = DateTimeOffset.UtcNow + ActiveSearchPollInterval;
         if (result.BrowseEvidence is { } browse &&
             !string.IsNullOrWhiteSpace(browse.OperationId))
         {
