@@ -835,6 +835,17 @@ public sealed class SqliteSchemaMigrator
             PRIMARY KEY (account_id, region, item_id, listing_id)
         );
 
+        CREATE TABLE IF NOT EXISTS market_region_competitor_poll_state (
+            account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            region TEXT NOT NULL,
+            item_id INTEGER NOT NULL,
+            last_total_listing_count INTEGER NOT NULL,
+            last_max_nq_price INTEGER NULL,
+            last_max_hq_price INTEGER NULL,
+            last_observed_at_utc TEXT NOT NULL,
+            PRIMARY KEY (account_id, region, item_id)
+        );
+
         CREATE TABLE IF NOT EXISTS market_region_competitor_events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,

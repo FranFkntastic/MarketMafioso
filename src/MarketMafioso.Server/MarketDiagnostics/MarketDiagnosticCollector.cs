@@ -402,12 +402,14 @@ public sealed class MarketDiagnosticCollector(
             if (result.Appeared + result.Repriced + result.Disappeared > 0)
             {
                 log.LogInformation(
-                    "Regional competitors for account {AccountId} in {Region}: {Appeared} appeared, {Repriced} repriced, {Disappeared} disappeared across {ItemCount} item(s).",
+                    "Regional competitors for account {AccountId} in {Region}: {Appeared} appeared, {Repriced} repriced, {Disappeared} disappeared ({Seeded} seeded, {WindowRevealed} window-revealed) across {ItemCount} item(s).",
                     accountId,
                     region,
                     result.Appeared,
                     result.Repriced,
                     result.Disappeared,
+                    result.Seeded,
+                    result.WindowRevealed,
                     snapshots.Length);
             }
         }
