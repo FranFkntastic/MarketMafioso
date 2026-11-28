@@ -151,7 +151,12 @@ public sealed record RegionCompetitorEventView
     public DateTimeOffset ObservedAtUtc { get; init; }
 }
 
-public sealed record RegionCompetitorRecordResult(int Appeared, int Repriced, int Disappeared);
+public sealed record RegionCompetitorRecordResult(
+    int Appeared,
+    int Repriced,
+    int Disappeared,
+    int Seeded = 0,
+    int WindowRevealed = 0);
 
 public sealed record RegionCompetitorsView
 {

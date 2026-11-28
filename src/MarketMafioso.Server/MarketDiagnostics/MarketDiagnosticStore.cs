@@ -842,6 +842,8 @@ public sealed class MarketDiagnosticStore(SqliteConnectionFactory connectionFact
         var appeared = 0;
         var repriced = 0;
         var disappeared = 0;
+        var seeded = 0;
+        var windowRevealed = 0;
         await using var connection = await connectionFactory.OpenConnectionAsync(cancellationToken);
         using var write = connectionFactory.BeginWrite(connection);
         var transaction = write.Transaction;
@@ -877,6 +879,23 @@ public sealed class MarketDiagnosticStore(SqliteConnectionFactory connectionFact
                 }
             }
 
+            var priorPoll = await ReadRegionCompetitorPollStateAsync(
+                connection, transaction, accountId, region, item.ItemId, cancellationToken);
+            var isInitialBaseline = priorPoll is null
+                && existing.Count == 0
+                && !await HasAnyRegionCompetitorRowAsync(
+                    connection, transaction, accountId, region, item.ItemId, cancellationToken);
+
+            // On the first poll after upgrade there is no poll state yet; existing active rows
+            // stand in for it, assuming the previous response was a full window.
+            var prevTotalCount = priorPoll?.TotalListingCount ?? listingLimit;
+            var prevMaxNq = priorPoll is not null
+                ? priorPoll.MaxNqUnitPrice
+                : MaxActivePrice(existing.Values, isHq: false);
+            var prevMaxHq = priorPoll is not null
+                ? priorPoll.MaxHqUnitPrice
+                : MaxActivePrice(existing.Values, isHq: true);
+
             var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (var listing in item.Competitors)
             {
@@ -888,13 +907,34 @@ public sealed class MarketDiagnosticStore(SqliteConnectionFactory connectionFact
                     : null;
                 if (!existing.TryGetValue(listing.ListingId, out var previous))
                 {
+                    // A listing new to the active set is only a real market change when the
+                    // previous window could have shown it. The first poll for an item seeds the
+                    // baseline, and a listing at or above the previous full window's ceiling was
+                    // most likely just revealed by cheaper listings leaving the top N.
+                    var prevMax = listing.IsHq ? prevMaxHq : prevMaxNq;
+                    string eventType;
+                    if (isInitialBaseline)
+                    {
+                        eventType = "Seeded";
+                        seeded++;
+                    }
+                    else if (prevTotalCount >= listingLimit && prevMax is { } max && listing.UnitPrice >= max)
+                    {
+                        eventType = "WindowRevealed";
+                        windowRevealed++;
+                    }
+                    else
+                    {
+                        eventType = "Appeared";
+                        appeared++;
+                    }
+
                     await UpsertRegionCompetitorAsync(connection, transaction, accountId, region, item, listing, observedAtUtc, cancellationToken);
                     await InsertRegionCompetitorEventAsync(
                         connection, transaction, accountId, region, item.ItemId, item.ItemName, listing.IsHq,
                         listing.WorldName, listing.ListingId, listing.RetainerId, listing.RetainerName,
-                        "Appeared", previousUnitPrice: null, listing.UnitPrice, listing.Quantity, ownFloor,
+                        eventType, previousUnitPrice: null, listing.UnitPrice, listing.Quantity, ownFloor,
                         listing.ReviewedAtUtc, observedAtUtc, cancellationToken);
-                    appeared++;
                 }
                 else if (previous.UnitPrice != listing.UnitPrice || previous.Quantity != listing.Quantity)
                 {
@@ -970,10 +1010,13 @@ public sealed class MarketDiagnosticStore(SqliteConnectionFactory connectionFact
                     ownFloor, previous.ReviewedAtUtc, observedAtUtc, cancellationToken);
                 disappeared++;
             }
+
+            await UpsertRegionCompetitorPollStateAsync(
+                connection, transaction, accountId, region, item, observedAtUtc, cancellationToken);
         }
 
         await transaction.CommitAsync(cancellationToken);
-        return new RegionCompetitorRecordResult(appeared, repriced, disappeared);
+        return new RegionCompetitorRecordResult(appeared, repriced, disappeared, seeded, windowRevealed);
     }
 
     public async Task<RegionCompetitorsView> ListRegionCompetitorsAsync(
@@ -983,7 +1026,8 @@ public sealed class MarketDiagnosticStore(SqliteConnectionFactory connectionFact
         string? retainerName,
         bool undercutOnly,
         int limit,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool includeWindowEvents = false)
     {
         if (accountIds.Count == 0)
             return new RegionCompetitorsView();
@@ -1076,10 +1120,12 @@ public sealed class MarketDiagnosticStore(SqliteConnectionFactory connectionFact
                   AND ($world IS NULL OR world_name = $world COLLATE NOCASE)
                   AND ($retainerName IS NULL OR retainer_name = $retainerName COLLATE NOCASE)
                   AND ($undercutOnly = 0 OR is_undercutting_own = 1)
+                  AND ($includeWindowEvents = 1 OR event_type NOT IN ('Seeded', 'WindowRevealed'))
                 ORDER BY observed_at_utc DESC, id DESC
                 LIMIT $limit;
                 """;
             AddFilters(command);
+            command.Parameters.AddWithValue("$includeWindowEvents", includeWindowEvents ? 1 : 0);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
             {
@@ -1223,6 +1269,108 @@ public sealed class MarketDiagnosticStore(SqliteConnectionFactory connectionFact
         command.Parameters.AddWithValue("$observedAt", Format(observedAtUtc));
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
+
+    private static uint? MaxActivePrice(IEnumerable<ActiveRegionCompetitor> listings, bool isHq)
+    {
+        uint? max = null;
+        foreach (var listing in listings)
+        {
+            if (listing.IsHq == isHq && (max is null || listing.UnitPrice > max))
+                max = listing.UnitPrice;
+        }
+
+        return max;
+    }
+
+    private static async Task<RegionCompetitorPollState?> ReadRegionCompetitorPollStateAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        long accountId,
+        string region,
+        uint itemId,
+        CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            SELECT last_total_listing_count, last_max_nq_price, last_max_hq_price
+            FROM market_region_competitor_poll_state
+            WHERE account_id = $accountId
+              AND region = $region
+              AND item_id = $itemId;
+            """;
+        command.Parameters.AddWithValue("$accountId", accountId);
+        command.Parameters.AddWithValue("$region", region);
+        command.Parameters.AddWithValue("$itemId", itemId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+            return null;
+
+        return new RegionCompetitorPollState(
+            TotalListingCount: checked((int)reader.GetInt64(0)),
+            MaxNqUnitPrice: reader.IsDBNull(1) ? null : checked((uint)reader.GetInt64(1)),
+            MaxHqUnitPrice: reader.IsDBNull(2) ? null : checked((uint)reader.GetInt64(2)));
+    }
+
+    private static async Task<bool> HasAnyRegionCompetitorRowAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        long accountId,
+        string region,
+        uint itemId,
+        CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            SELECT EXISTS (
+                SELECT 1
+                FROM market_region_competitor_listings
+                WHERE account_id = $accountId
+                  AND region = $region
+                  AND item_id = $itemId
+            );
+            """;
+        command.Parameters.AddWithValue("$accountId", accountId);
+        command.Parameters.AddWithValue("$region", region);
+        command.Parameters.AddWithValue("$itemId", itemId);
+        return Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken)) != 0;
+    }
+
+    private static async Task UpsertRegionCompetitorPollStateAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        long accountId,
+        string region,
+        RegionCompetitorItemSnapshot item,
+        DateTimeOffset observedAtUtc,
+        CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            INSERT INTO market_region_competitor_poll_state (
+                account_id, region, item_id, last_total_listing_count,
+                last_max_nq_price, last_max_hq_price, last_observed_at_utc
+            )
+            VALUES ($accountId, $region, $itemId, $totalCount, $maxNq, $maxHq, $observedAt)
+            ON CONFLICT (account_id, region, item_id) DO UPDATE SET
+                last_total_listing_count = excluded.last_total_listing_count,
+                last_max_nq_price = excluded.last_max_nq_price,
+                last_max_hq_price = excluded.last_max_hq_price,
+                last_observed_at_utc = excluded.last_observed_at_utc;
+            """;
+        command.Parameters.AddWithValue("$accountId", accountId);
+        command.Parameters.AddWithValue("$region", region);
+        command.Parameters.AddWithValue("$itemId", item.ItemId);
+        command.Parameters.AddWithValue("$totalCount", item.TotalListingCount);
+        command.Parameters.AddWithValue("$maxNq", Db(item.MaximumNqUnitPrice));
+        command.Parameters.AddWithValue("$maxHq", Db(item.MaximumHqUnitPrice));
+        command.Parameters.AddWithValue("$observedAt", Format(observedAtUtc));
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private sealed record RegionCompetitorPollState(int TotalListingCount, uint? MaxNqUnitPrice, uint? MaxHqUnitPrice);
 
     private static string? NullIfBlank(string? value) =>
         string.IsNullOrWhiteSpace(value) ? null : value;

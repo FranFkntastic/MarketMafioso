@@ -184,6 +184,7 @@ internal static class MarketDiagnosticEndpoints
         string? retainerName,
         bool? undercutOnly,
         int? limit,
+        bool? includeWindowEvents,
         CancellationToken token)
     {
         var accountIds = await GetAccountIdsAsync(context, connectionFactory, token);
@@ -194,7 +195,8 @@ internal static class MarketDiagnosticEndpoints
             retainerName,
             undercutOnly ?? false,
             limit ?? 200,
-            token));
+            token,
+            includeWindowEvents ?? false));
     }
 
     private static async Task<IResult> ListSales(
