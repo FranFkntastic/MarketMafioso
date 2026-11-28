@@ -12,6 +12,10 @@ namespace MarketMafioso.MarketAcquisition;
 public sealed class MarketAcquisitionRouteEngine : IDisposable
 {
     private static readonly TimeSpan RouteMonitorInterval = TimeSpan.FromMilliseconds(500);
+    // Local UI/state steps (closing listings, item-search sub-steps, browse page/history correlation, between-areas
+    // preflight, post-arrival Lifestream idle) re-check at this cadence. Long external waits (mid-zone travel,
+    // navigation), listing-scroll continuations and purchase pacing keep RouteMonitorInterval or their own delays.
+    private static readonly TimeSpan ActiveStepInterval = TimeSpan.FromMilliseconds(100);
     private static readonly TimeSpan TravelPreparationOperationTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan SameDataCenterWorldTravelArrivalOperationTimeout = TimeSpan.FromMinutes(3);
     private static readonly TimeSpan DataCenterTravelArrivalOperationTimeout = TimeSpan.FromMinutes(6);
@@ -958,10 +962,9 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
                 return MarketAcquisitionRouteEngineTickResult.Idle("Route has no active stop.");
 
             if (activeStop.ActiveItemSubtask is { } skipped && activeStop.Status is "Pending" or "Arrived" &&
-                inventoryFullLines.TryGetValue(skipped.LineId, out var skipDetail))
+                inventoryFullLines.ContainsKey(skipped.LineId))
             {
-                ReportAcquisitionLineProgress(skipped, "SkippedInventoryFull", 0, 0, skipDetail);
-                UpdateStatus(runner.SkipInventorySatisfiedLine(skipDetail));
+                SkipInventoryFullLines(activeStop);
             }
             else if (string.Equals(activeStop.Status, "Pending", StringComparison.OrdinalIgnoreCase))
                 HandlePendingStop(activeStop);
@@ -973,6 +976,9 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
             if (runner.ActiveStop is { Status: "Purchasing" } &&
                 purchaseAutomation.PurchaseSession?.IsActive != true)
             {
+                // Purchase pacing is unchanged by the active-step cadence: purchase work never re-enters sooner
+                // than the route monitor interval unless it schedules its own delay.
+                DelayNextRouteMonitorAtLeast(RouteMonitorInterval);
                 BeginNextWorldPurchase();
             }
 
@@ -1024,7 +1030,9 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
                 runner.ClearSearchSubmission("Route advanced or stopped before the next live listing read.");
 
             state.ProbeRunning = false;
-            state.NextRouteMonitorUtc = clock.UtcNow.Add(RouteMonitorInterval);
+            // Re-check promptly after the probe, but keep any longer wait the probe scheduled itself
+            // (a listing-scroll continuation needs the rows to render before its bounded next attempt).
+            DelayNextRouteMonitorAtLeast(ActiveStepInterval);
             ReportRouteProgress();
         }
     }
@@ -1122,7 +1130,7 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
                 {
                     ["preparationState"] = "MarketBoardCloseRequested",
                 });
-            state.NextRouteMonitorUtc = clock.UtcNow.AddMilliseconds(250);
+            state.NextRouteMonitorUtc = clock.UtcNow.Add(ActiveStepInterval);
             return;
         }
 
@@ -1187,7 +1195,7 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
                         ["blockingAddons"] = string.Join(", ", preflight.BlockingAddons),
                     });
                 UpdateStatus(runner.RecordTravelPreflightBlocked(preflight));
-                state.NextRouteMonitorUtc = clock.UtcNow.Add(RouteMonitorInterval);
+                state.NextRouteMonitorUtc = clock.UtcNow.Add(ActiveStepInterval);
                 return;
             }
 
@@ -1243,7 +1251,11 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
         lastDepartureStage = null;
         if (!travelResult.Success && string.Equals(runner.State, "Failed", StringComparison.OrdinalIgnoreCase))
             UpdateStatus(FailRoute(travelResult.Message));
-        state.NextRouteMonitorUtc = clock.UtcNow.AddSeconds(2);
+        // An accepted `/li` is observed at the travel cadence (unstarted travel has its own resend grace); a refused
+        // dispatch keeps the longer back-off so the command is not re-sent rapidly.
+        state.NextRouteMonitorUtc = travelResult.Success
+            ? clock.UtcNow.Add(RouteMonitorInterval)
+            : clock.UtcNow.AddSeconds(2);
     }
 
     private MarketAcquisitionRouteOperationSnapshot EnsureTravelPreparationOperation(
@@ -1478,7 +1490,10 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
                         });
                 }
                 UpdateStatus(runner.RecordTravelCompletion(completion));
-                state.NextRouteMonitorUtc = clock.UtcNow.Add(RouteMonitorInterval);
+                // Mid-zone travel is long external work; once on the target world, Lifestream idle and the board
+                // opening are short local transitions worth catching promptly.
+                state.NextRouteMonitorUtc = clock.UtcNow.Add(
+                    completion.TargetWorldReached ? ActiveStepInterval : RouteMonitorInterval);
                 return;
             }
 
@@ -1517,7 +1532,7 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
                 reconciledSearch = searchKey;
                 if (stop.ActiveItemSubtask is { } task && IsInventorySatisfied(task))
                 {
-                    SkipInventorySatisfiedLine(stop);
+                    SkipConsecutiveInventorySatisfiedLines(stop);
                     return;
                 }
             }
@@ -1530,7 +1545,7 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
                         lifestreamStateAvailable: true,
                         lifestreamBusy: false,
                         marketBoardReady: false)));
-                state.NextRouteMonitorUtc = clock.UtcNow.AddMilliseconds(250);
+                state.NextRouteMonitorUtc = clock.UtcNow.Add(ActiveStepInterval);
                 return;
             }
 
@@ -1561,7 +1576,7 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
                 if (TryObserveConclusiveListingPrefix(operation, activeLine, currentWorld, searchResult.BrowseEvidence))
                     return;
 
-                state.NextRouteMonitorUtc = clock.UtcNow.Add(RouteMonitorInterval);
+                state.NextRouteMonitorUtc = clock.UtcNow.Add(ActiveStepInterval);
                 return;
             }
 
@@ -1624,7 +1639,7 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
         state.MarketBoardReadResult = prefixRead;
         state.LiveCandidatePlan = prefixPlan;
         state.AcquisitionStatus = $"Eligible price range observed. Waiting for native listings and history. {prefixPlan.Message}";
-        state.NextRouteMonitorUtc = clock.UtcNow.Add(RouteMonitorInterval);
+        state.NextRouteMonitorUtc = clock.UtcNow.Add(ActiveStepInterval);
         return true;
     }
 
@@ -2769,7 +2784,7 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
         state.LiveCandidatePlan = null;
         ClearMarketBoardAutomationState();
         runner.ClearSearchSubmission("Advancing to next route item.");
-        state.NextRouteMonitorUtc = clock.UtcNow.AddMilliseconds(250);
+        state.NextRouteMonitorUtc = clock.UtcNow.Add(ActiveStepInterval);
     }
 
     private void ClearMarketBoardAutomationState()
@@ -3569,6 +3584,56 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
         UpdateStatus(runner.SkipInventorySatisfiedLine());
     }
 
+    /// <summary>
+    /// Skips every consecutive inventory-satisfied line on an arrived stop in one tick. No market query is sent and
+    /// the stop's inventory was just reconciled for all of its lines, so each skip still records its own line progress,
+    /// diagnostic event and world summary; the loop is capped at the stop's line count and stops at the first line that
+    /// still needs a search, a stop/route transition, or a route that is no longer running.
+    /// </summary>
+    private void SkipConsecutiveInventorySatisfiedLines(MarketAcquisitionGuidedRouteStop stop)
+    {
+        for (var skipped = 0; skipped < stop.ItemSubtasks.Count; skipped++)
+        {
+            SkipInventorySatisfiedLine(stop);
+            if (!runner.IsRunning || !ReferenceEquals(runner.ActiveStop, stop) ||
+                !string.Equals(stop.Status, "Arrived", StringComparison.OrdinalIgnoreCase) ||
+                stop.ActiveItemSubtask is not { } next || !IsInventorySatisfied(next))
+            {
+                break;
+            }
+        }
+
+        // The next search (or the next stop's travel preparation) is a local transition; take it on the next frame.
+        state.NextRouteMonitorUtc = clock.UtcNow;
+    }
+
+    /// <summary>Skips consecutive lines already marked inventory-full on a pending or arrived stop in one tick.</summary>
+    private void SkipInventoryFullLines(MarketAcquisitionGuidedRouteStop stop)
+    {
+        for (var skipped = 0; skipped < stop.ItemSubtasks.Count; skipped++)
+        {
+            if (!runner.IsRunning || !ReferenceEquals(runner.ActiveStop, stop) ||
+                stop.Status is not ("Pending" or "Arrived") ||
+                stop.ActiveItemSubtask is not { } line ||
+                !inventoryFullLines.TryGetValue(line.LineId, out var detail))
+            {
+                break;
+            }
+
+            ReportAcquisitionLineProgress(line, "SkippedInventoryFull", 0, 0, detail);
+            UpdateStatus(runner.SkipInventorySatisfiedLine(detail));
+        }
+
+        state.NextRouteMonitorUtc = clock.UtcNow;
+    }
+
+    private void DelayNextRouteMonitorAtLeast(TimeSpan delay)
+    {
+        var next = clock.UtcNow.Add(delay);
+        if (state.NextRouteMonitorUtc < next)
+            state.NextRouteMonitorUtc = next;
+    }
+
     private MarketAcquisitionRouteActionResult UpdateStatus(MarketAcquisitionRouteActionResult result)
     {
         state.AcquisitionStatus = result.Message;
@@ -3800,7 +3865,7 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
         if (!browse.IsActive)
             return false;
         state.AcquisitionStatus = $"Waiting for native listings and history before route handoff. {browse.Message}";
-        state.NextRouteMonitorUtc = clock.UtcNow.Add(RouteMonitorInterval);
+        state.NextRouteMonitorUtc = clock.UtcNow.Add(ActiveStepInterval);
         return true;
     }
 
