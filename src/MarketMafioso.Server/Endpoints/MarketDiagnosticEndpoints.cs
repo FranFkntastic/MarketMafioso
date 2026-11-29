@@ -231,6 +231,7 @@ internal static class MarketDiagnosticEndpoints
             evidence.EvidenceId.Length > 128 ||
             evidence.Source?.Length > 64 ||
             evidence.RetainerName?.Length > 64 ||
+            evidence.BuyerName?.Length > 64 ||
             evidence.RawMessage?.Length > 2000)
         {
             return Results.BadRequest(new { error = "invalid_sale_evidence" });
@@ -279,7 +280,9 @@ internal static class MarketDiagnosticEndpoints
                     }),
                 },
                 token);
-            await alertSink.SendSaleAsync(evidence, result, token);
+            // Sale History replays up to 20 past sales per retainer; only live sale lines alert.
+            if (!string.Equals(evidence.Source, "RetainerHistory", StringComparison.Ordinal))
+                await alertSink.SendSaleAsync(evidence, result, token);
         }
         return result.Duplicate
             ? Results.Ok(result)

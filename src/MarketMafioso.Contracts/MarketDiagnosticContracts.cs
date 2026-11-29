@@ -18,6 +18,8 @@ public sealed record RetainerSaleEvidenceCreateRequest
     public string? CharacterName { get; init; }
     public string? HomeWorld { get; init; }
     public string? RawMessage { get; init; }
+    /// <summary>Buyer as the retainer's Sale History names them; chat sale lines carry none.</summary>
+    public string? BuyerName { get; init; }
 }
 
 public sealed record RetainerSaleEvidenceCreateResponse

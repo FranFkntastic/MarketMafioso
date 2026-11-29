@@ -186,6 +186,7 @@ public sealed record RetainerSaleEventView
     public DateTimeOffset? LatestEventAtUtc { get; init; }
     public int? CandidateCount { get; init; }
     public DateTimeOffset ObservedAtUtc { get; init; }
+    public string? BuyerName { get; init; }
 }
 
 public enum MarketObservationClassification
