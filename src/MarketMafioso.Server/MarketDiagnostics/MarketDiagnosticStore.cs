@@ -1418,7 +1418,8 @@ public sealed class MarketDiagnosticStore(SqliteConnectionFactory connectionFact
                 earliest_event_at_utc,
                 latest_event_at_utc,
                 candidate_count,
-                observed_at_utc
+                observed_at_utc,
+                buyer_name
             FROM retainer_sale_events
             WHERE account_id IN ({string.Join(", ", accountParameters)})
               AND ($confidence IS NULL OR confidence = $confidence COLLATE NOCASE)
@@ -1458,6 +1459,7 @@ public sealed class MarketDiagnosticStore(SqliteConnectionFactory connectionFact
                 LatestEventAtUtc = reader.IsDBNull(17) ? null : ParseRequired(reader.GetString(17)),
                 CandidateCount = reader.IsDBNull(18) ? null : checked((int)reader.GetInt64(18)),
                 ObservedAtUtc = ParseRequired(reader.GetString(19)),
+                BuyerName = reader.IsDBNull(20) ? null : reader.GetString(20),
             });
         }
 
@@ -1476,10 +1478,56 @@ public sealed class MarketDiagnosticStore(SqliteConnectionFactory connectionFact
             ? "RetainerSaleChat"
             : evidence.Source.Trim();
         var rawEvidence = JsonSerializer.Serialize(evidence);
+        var buyerName = string.IsNullOrWhiteSpace(evidence.BuyerName) ? null : evidence.BuyerName.Trim();
 
         await using var connection = await connectionFactory.OpenConnectionAsync(cancellationToken);
         using var write = connectionFactory.BeginWrite(connection);
         var transaction = write.Transaction;
+
+        // A resend, or evidence already absorbed into a row the other source created.
+        var known = await FindSaleByEvidenceAsync(connection, transaction, accountId, evidenceId, cancellationToken);
+        if (known is { } existing)
+        {
+            await transaction.CommitAsync(cancellationToken);
+            return new RetainerSaleEvidenceCreateResponse
+            {
+                Id = existing.Id,
+                Duplicate = true,
+                OwnedListingVersionId = existing.ListingId,
+            };
+        }
+
+        // The same sale already recorded by the other source (chat line vs Sale History) is
+        // merged into that row instead of counted twice.
+        var counterpart = await FindSaleCounterpartAsync(
+            connection,
+            transaction,
+            accountId,
+            source,
+            evidence,
+            cancellationToken);
+        if (counterpart is { } other)
+        {
+            var mergedListingId = await MergeSaleCounterpartAsync(
+                connection,
+                transaction,
+                accountId,
+                source,
+                evidenceId,
+                evidence,
+                buyerName,
+                rawEvidence,
+                other,
+                cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+            return new RetainerSaleEvidenceCreateResponse
+            {
+                Id = other.Id,
+                Duplicate = true,
+                OwnedListingVersionId = mergedListingId,
+            };
+        }
+
         var matchedListing = await FindConfirmedSaleListingAsync(
             connection,
             transaction,
@@ -1510,7 +1558,8 @@ public sealed class MarketDiagnosticStore(SqliteConnectionFactory connectionFact
                 candidate_count,
                 observed_at_utc,
                 evidence_hash,
-                raw_evidence_json
+                raw_evidence_json,
+                buyer_name
             )
             VALUES (
                 $accountId,
@@ -1533,9 +1582,11 @@ public sealed class MarketDiagnosticStore(SqliteConnectionFactory connectionFact
                 1,
                 $observedAt,
                 $evidenceHash,
-                $rawEvidence
+                $rawEvidence,
+                $buyerName
             );
             """;
+        command.Parameters.AddWithValue("$buyerName", Db(buyerName));
         command.Parameters.AddWithValue("$accountId", accountId);
         command.Parameters.AddWithValue("$ownedListingVersionId", Db(matchedListing?.Id));
         command.Parameters.AddWithValue("$source", source);
@@ -1597,6 +1648,216 @@ public sealed class MarketDiagnosticStore(SqliteConnectionFactory connectionFact
             Duplicate = !inserted,
             OwnedListingVersionId = linkedListingId,
         };
+    }
+
+    private const string RetainerHistorySource = "RetainerHistory";
+    private const string RetainerSaleChatSource = "RetainerSaleChat";
+
+    // A chat line arrives the moment the sale happens; Sale History carries the server's sale time.
+    private static readonly TimeSpan SaleCounterpartWindow = TimeSpan.FromMinutes(10);
+
+    private sealed record SaleCounterpart(
+        long Id,
+        long? ListingId,
+        ulong? TotalGil,
+        uint? UnitPrice,
+        string? RawEvidence);
+
+    private static async Task<(long Id, long? ListingId)?> FindSaleByEvidenceAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        long accountId,
+        string evidenceId,
+        CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            SELECT id, owned_listing_version_id
+            FROM retainer_sale_events
+            WHERE account_id = $accountId
+              AND (evidence_hash = $evidenceHash OR merged_evidence_hash = $evidenceHash)
+            LIMIT 1;
+            """;
+        command.Parameters.AddWithValue("$accountId", accountId);
+        command.Parameters.AddWithValue("$evidenceHash", evidenceId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+            return null;
+        return (reader.GetInt64(0), reader.IsDBNull(1) ? null : reader.GetInt64(1));
+    }
+
+    /// <summary>
+    /// Finds the not-yet-merged row the other sale source recorded for this sale: same item,
+    /// quality and character within <see cref="SaleCounterpartWindow"/>, with a chat total that
+    /// is the history gross less at most the market tax. Nearest in time wins.
+    /// </summary>
+    private static async Task<SaleCounterpart?> FindSaleCounterpartAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        long accountId,
+        string source,
+        RetainerSaleEvidenceCreateRequest evidence,
+        CancellationToken cancellationToken)
+    {
+        var otherSource = source switch
+        {
+            RetainerHistorySource => RetainerSaleChatSource,
+            RetainerSaleChatSource => RetainerHistorySource,
+            _ => null,
+        };
+        if (otherSource is null)
+            return null;
+
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            SELECT id, owned_listing_version_id, total_gil, unit_price, raw_evidence_json, event_at_utc
+            FROM retainer_sale_events
+            WHERE account_id = $accountId
+              AND source = $otherSource
+              AND merged_evidence_hash IS NULL
+              AND item_id = $itemId
+              AND is_hq = $isHq
+              AND ($characterName IS NULL OR character_name IS NULL OR character_name = $characterName COLLATE NOCASE)
+              AND event_at_utc >= $from
+              AND event_at_utc <= $to;
+            """;
+        command.Parameters.AddWithValue("$accountId", accountId);
+        command.Parameters.AddWithValue("$otherSource", otherSource);
+        command.Parameters.AddWithValue("$itemId", evidence.ItemId);
+        command.Parameters.AddWithValue("$isHq", evidence.IsHq ? 1 : 0);
+        command.Parameters.AddWithValue("$characterName", Db(evidence.CharacterName));
+        command.Parameters.AddWithValue("$from", Format(evidence.EventAtUtc - SaleCounterpartWindow));
+        command.Parameters.AddWithValue("$to", Format(evidence.EventAtUtc + SaleCounterpartWindow));
+
+        SaleCounterpart? best = null;
+        var bestDistance = TimeSpan.MaxValue;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var candidate = new SaleCounterpart(
+                reader.GetInt64(0),
+                reader.IsDBNull(1) ? null : reader.GetInt64(1),
+                reader.IsDBNull(2) ? null : checked((ulong)reader.GetInt64(2)),
+                reader.IsDBNull(3) ? null : checked((uint)reader.GetInt64(3)),
+                reader.IsDBNull(4) ? null : reader.GetString(4));
+            var history = source == RetainerHistorySource
+                ? (evidence.TotalGil, evidence.UnitPrice)
+                : (candidate.TotalGil ?? 0, candidate.UnitPrice);
+            var chatTotal = source == RetainerHistorySource ? candidate.TotalGil ?? 0 : evidence.TotalGil;
+            if (!IsChatTotalOfHistorySale(chatTotal, history.Item1, history.Item2))
+                continue;
+
+            var distance = (ParseRequired(reader.GetString(5)) - evidence.EventAtUtc).Duration();
+            if (distance < bestDistance)
+            {
+                best = candidate;
+                bestDistance = distance;
+            }
+        }
+
+        return best;
+    }
+
+    // Chat reports the seller's gil after the market tax (at most 5%); Sale History reports the
+    // sale price. Either the history total or its per-unit price is accepted as the gross, so a
+    // misread of which one the window shows still merges rather than double-counts.
+    private static bool IsChatTotalOfHistorySale(ulong chatTotal, ulong historyTotal, uint? historyUnitPrice)
+    {
+        static bool Within(ulong net, ulong gross) =>
+            gross > 0 && net <= gross && net >= gross * 90 / 100;
+        return chatTotal > 0 &&
+               (Within(chatTotal, historyTotal) ||
+                historyUnitPrice is { } unit && Within(chatTotal, unit));
+    }
+
+    private static async Task<long?> MergeSaleCounterpartAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        long accountId,
+        string source,
+        string evidenceId,
+        RetainerSaleEvidenceCreateRequest evidence,
+        string? buyerName,
+        string rawEvidence,
+        SaleCounterpart counterpart,
+        CancellationToken cancellationToken)
+    {
+        var combinedRaw = counterpart.RawEvidence is null ? rawEvidence : $"[{counterpart.RawEvidence},{rawEvidence}]";
+        await using (var merge = connection.CreateCommand())
+        {
+            merge.Transaction = transaction;
+            if (source == RetainerHistorySource)
+            {
+                // Sale History is the stronger source: the row takes its identity and exact sale
+                // time. The chat line's gil stays, because it is what the seller actually received.
+                merge.CommandText = """
+                    UPDATE retainer_sale_events
+                    SET source = $source,
+                        merged_evidence_hash = evidence_hash,
+                        evidence_hash = $evidenceHash,
+                        retainer_id = COALESCE($retainerId, retainer_id),
+                        retainer_name = COALESCE($retainerName, retainer_name),
+                        character_name = COALESCE(character_name, $characterName),
+                        world = COALESCE(world, $world),
+                        item_name = COALESCE(item_name, $itemName),
+                        quantity = COALESCE($quantity, quantity),
+                        unit_price = COALESCE($unitPrice, unit_price),
+                        buyer_name = COALESCE($buyerName, buyer_name),
+                        event_at_utc = $eventAt,
+                        earliest_event_at_utc = $eventAt,
+                        latest_event_at_utc = $eventAt,
+                        raw_evidence_json = $raw
+                    WHERE id = $id;
+                    """;
+                merge.Parameters.AddWithValue("$source", RetainerHistorySource);
+                merge.Parameters.AddWithValue("$evidenceHash", evidenceId);
+                merge.Parameters.AddWithValue("$retainerId", Db(evidence.RetainerId));
+                merge.Parameters.AddWithValue("$retainerName", Db(evidence.RetainerName));
+                merge.Parameters.AddWithValue("$characterName", Db(evidence.CharacterName));
+                merge.Parameters.AddWithValue("$world", Db(evidence.HomeWorld));
+                merge.Parameters.AddWithValue("$itemName", Db(evidence.ItemName));
+                merge.Parameters.AddWithValue("$quantity", Db(evidence.Quantity));
+                merge.Parameters.AddWithValue("$unitPrice", Db(evidence.UnitPrice));
+                merge.Parameters.AddWithValue("$buyerName", Db(buyerName));
+                merge.Parameters.AddWithValue("$eventAt", Format(evidence.EventAtUtc));
+            }
+            else
+            {
+                // A late chat line for a sale Sale History already recorded: remember its id, and
+                // keep its after-fees gil like a merge in the other direction does.
+                merge.CommandText = """
+                    UPDATE retainer_sale_events
+                    SET merged_evidence_hash = $evidenceHash,
+                        total_gil = $totalGil,
+                        raw_evidence_json = $raw
+                    WHERE id = $id;
+                    """;
+                merge.Parameters.AddWithValue("$evidenceHash", evidenceId);
+                merge.Parameters.AddWithValue("$totalGil", checked((long)evidence.TotalGil));
+            }
+
+            merge.Parameters.AddWithValue("$raw", combinedRaw);
+            merge.Parameters.AddWithValue("$id", counterpart.Id);
+            await merge.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        if (counterpart.ListingId is { } linked)
+            return linked;
+
+        // The merged row may now carry enough identity (retainer, quantity, price) to name its listing.
+        var listing = await FindConfirmedSaleListingAsync(connection, transaction, accountId, evidence, cancellationToken);
+        if (listing is null)
+            return null;
+        await ReconcileConfirmedSaleAsync(
+            connection,
+            transaction,
+            counterpart.Id,
+            listing.Id,
+            evidence.EventAtUtc,
+            cancellationToken);
+        return listing.Id;
     }
 
     public async Task<MarketSaleHistoryProbe?> GetDueSaleHistoryProbeAsync(

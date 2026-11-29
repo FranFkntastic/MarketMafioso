@@ -79,6 +79,13 @@ public sealed class SqliteSchemaMigrator
             await AddColumnIfMissingAsync(connection, transaction, "retainer_sale_events", "latest_event_at_utc", "TEXT NULL", cancellationToken);
             await AddColumnIfMissingAsync(connection, transaction, "retainer_sale_events", "candidate_count", "INTEGER NULL", cancellationToken);
             await AddColumnIfMissingAsync(connection, transaction, "retainer_sale_events", "character_name", "TEXT NULL", cancellationToken);
+            await AddColumnIfMissingAsync(connection, transaction, "retainer_sale_events", "buyer_name", "TEXT NULL", cancellationToken);
+            await AddColumnIfMissingAsync(connection, transaction, "retainer_sale_events", "merged_evidence_hash", "TEXT NULL", cancellationToken);
+            // One sale seen by both chat and Sale History is one row; the absorbed evidence id stays findable.
+            await ExecuteAsync(connection, transaction, """
+            CREATE INDEX IF NOT EXISTS idx_retainer_sale_events_merged_evidence
+            ON retainer_sale_events(account_id, merged_evidence_hash) WHERE merged_evidence_hash IS NOT NULL;
+            """, cancellationToken);
             await AddColumnIfMissingAsync(connection, transaction, "market_evidence_observations", "aggregate_json", "TEXT NULL", cancellationToken);
             await AddColumnIfMissingAsync(connection, transaction, "market_evidence_observations", "source_build", "TEXT NULL", cancellationToken);
             await AddColumnIfMissingAsync(connection, transaction, "market_evidence_observations", "capture_mode", "TEXT NULL", cancellationToken);
@@ -792,7 +799,9 @@ public sealed class SqliteSchemaMigrator
             candidate_count INTEGER NULL,
             observed_at_utc TEXT NOT NULL,
             evidence_hash TEXT NULL,
-            raw_evidence_json TEXT NULL
+            raw_evidence_json TEXT NULL,
+            buyer_name TEXT NULL,
+            merged_evidence_hash TEXT NULL
         );
 
         CREATE TABLE IF NOT EXISTS market_region_observations (
