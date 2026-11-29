@@ -477,6 +477,7 @@ public sealed class MarketAcquisitionRequestWorkspace : IDisposable
                         MinimumStopValueGil = config.MarketAcquisitionMinimumStopValueGil,
                         MinimumStopCoveragePercent = config.MarketAcquisitionMinimumStopCoveragePercent,
                         ExhaustiveResearchMode = config.MarketAcquisitionExhaustiveResearchMode,
+                        SkipDustListings = config.MarketAcquisitionSkipDustListings,
                     },
                     token).ConfigureAwait(false);
             }
@@ -515,6 +516,7 @@ public sealed class MarketAcquisitionRequestWorkspace : IDisposable
                 MinimumStopValueGil = config.MarketAcquisitionMinimumStopValueGil,
                 MinimumStopCoveragePercent = config.MarketAcquisitionMinimumStopCoveragePercent,
                 ExhaustiveResearchMode = config.MarketAcquisitionExhaustiveResearchMode,
+                SkipDustListings = config.MarketAcquisitionSkipDustListings,
                 InventoryBaselineOverrides = inventoryBaselineOverrides,
             },
             token).ConfigureAwait(false);
@@ -540,6 +542,7 @@ public sealed class MarketAcquisitionRequestWorkspace : IDisposable
                 MinimumStopValueGil = config.MarketAcquisitionMinimumStopValueGil,
                 MinimumStopCoveragePercent = config.MarketAcquisitionMinimumStopCoveragePercent,
                 ExhaustiveResearchMode = config.MarketAcquisitionExhaustiveResearchMode,
+                SkipDustListings = config.MarketAcquisitionSkipDustListings,
             },
             token).ConfigureAwait(false);
         return retained is null ? result : result with

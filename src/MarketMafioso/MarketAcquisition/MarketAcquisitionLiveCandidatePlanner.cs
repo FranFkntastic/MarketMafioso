@@ -6,6 +6,17 @@ namespace MarketMafioso.MarketAcquisition;
 
 public static class MarketAcquisitionLiveCandidatePlanner
 {
+    /// <summary>A listing of at most this many units can be dust (see <see cref="DustListingMinSavingsGil"/>).</summary>
+    public const uint DustListingMaxQuantity = 5;
+
+    /// <summary>
+    /// A tiny listing saving less than this under the unit ceiling costs a whole purchase for almost nothing: with the
+    /// plan's SkipDustListings on, a target line passes it over while larger eligible listings still meet the target.
+    /// </summary>
+    public const ulong DustListingMinSavingsGil = 1_000;
+
+    public const string DustListingSkippedReason = "DustListingSkipped";
+
     public static bool TryBuildConclusiveSortedPrefixPlan(
         MarketAcquisitionRequestView request,
         MarketAcquisitionPlan plan,
@@ -93,6 +104,7 @@ public static class MarketAcquisitionLiveCandidatePlanner
         Validate(request, plan, currentWorld, itemId);
         return BuildCandidatePlanCore(
             request,
+            plan.SkipDustListings,
             currentWorld,
             itemId,
             EnrichRetainerNames(liveListings, FindPlannedListings(plan, currentWorld, itemId)),
@@ -114,6 +126,7 @@ public static class MarketAcquisitionLiveCandidatePlanner
         EnsureFresh(readResult);
         return BuildCandidatePlanCore(
             request,
+            plan.SkipDustListings,
             currentWorld,
             readResult.ItemId,
             EnrichRetainerNames(readResult.Listings, FindPlannedListings(plan, currentWorld, readResult.ItemId)),
@@ -156,6 +169,7 @@ public static class MarketAcquisitionLiveCandidatePlanner
         Validate(request, plan, activeSubtask, currentWorld, itemId);
         return BuildCandidatePlanCore(
             request,
+            plan.SkipDustListings,
             currentWorld,
             itemId,
             EnrichRetainerNames(liveListings, activeSubtask.Listings),
@@ -179,6 +193,7 @@ public static class MarketAcquisitionLiveCandidatePlanner
         EnsureFresh(readResult);
         return BuildCandidatePlanCore(
             request,
+            plan.SkipDustListings,
             currentWorld,
             readResult.ItemId,
             EnrichRetainerNames(readResult.Listings, activeSubtask.Listings),
@@ -213,7 +228,7 @@ public static class MarketAcquisitionLiveCandidatePlanner
         string world, MarketBoardReadResult read, uint purchased, uint spent, MarketAcquisitionLiveCandidatePlan original)
     {
         var remaining = plan.RunSpend.ConfirmedGil >= plan.RunSpendCap ? 0UL : plan.RunSpendCap - plan.RunSpend.ConfirmedGil;
-        var result = BuildCandidatePlanCore(request, world, read.ItemId,
+        var result = BuildCandidatePlanCore(request, plan.SkipDustListings, world, read.ItemId,
             EnrichRetainerNames(read.Listings, subtask?.Listings ?? FindPlannedListings(plan, world, read.ItemId)),
             purchased, spent, read, remaining);
         plan.RunSpend.CheapestUnaffordableGil = result.Rows.Where(r => r.Reason == "RunBudgetExceeded")
@@ -224,6 +239,7 @@ public static class MarketAcquisitionLiveCandidatePlanner
 
     private static MarketAcquisitionLiveCandidatePlan BuildCandidatePlanCore(
         MarketAcquisitionRequestView request,
+        bool skipDustListings,
         string currentWorld,
         uint itemId,
         IEnumerable<MarketBoardLiveListing> liveListings,
@@ -249,10 +265,6 @@ public static class MarketAcquisitionLiveCandidatePlanner
                 ConfirmedPurchasedQuantity = 0,
             }
             : null;
-        var selectedQuantity = 0u;
-        var selectedGil = 0u;
-        var rows = new List<MarketAcquisitionLiveCandidateRow>();
-
         var realListings = liveListings
             .Where(MarketBoardListingIntegrity.IsRealListing)
             .Select(listing => ValidateLiveListing(listing, currentWorld, itemId))
@@ -261,6 +273,79 @@ public static class MarketAcquisitionLiveCandidatePlanner
             .ThenBy(listing => listing.RetainerName, StringComparer.OrdinalIgnoreCase)
             .ThenBy(listing => listing.ListingId, StringComparer.Ordinal)
             .ToList();
+
+        var (rows, selectedQuantity, selectedGil) = SelectListings(
+            request, mode, hasGilCap, hasMaxQuantity, targetBudget, realListings, alreadyPurchasedQuantity, alreadySpentGil,
+            remainingRunGil, skipDust: false);
+        // Dust is passed over only when the larger listings alone still meet the target; otherwise every eligible
+        // listing stays in play, so the filter never leaves a line short.
+        if (skipDustListings && mode == "TargetQuantity" &&
+            realListings.Any(listing => IsEligibleNonDust(request, listing)))
+        {
+            var filtered = SelectListings(
+                request, mode, hasGilCap, hasMaxQuantity, targetBudget, realListings, alreadyPurchasedQuantity, alreadySpentGil,
+                remainingRunGil, skipDust: true);
+            if (filtered.Rows.Any(row => row.Reason == DustListingSkippedReason) &&
+                checked(alreadyPurchasedQuantity + filtered.SelectedQuantity) >= request.Quantity)
+            {
+                (rows, selectedQuantity, selectedGil) = filtered;
+            }
+        }
+
+        var status = ResolveStatus(
+            mode,
+            request.Quantity,
+            checked(alreadyPurchasedQuantity + selectedQuantity),
+            selectedQuantity,
+            rows,
+            readResult);
+        return new MarketAcquisitionLiveCandidatePlan
+        {
+            RemainingNeed = request.Quantity > alreadyPurchasedQuantity ? request.Quantity - alreadyPurchasedQuantity : 0,
+            CheapestSeenPrice = rows.Count == 0 ? null : rows.Min(row => row.LiveListing.UnitPrice),
+            SmallestStack = rows.Where(row => row.Reason == "TargetOverageExceeded").Select(row => (uint?)row.LiveListing.Quantity).Min(),
+            UnitPriceLimit = request.MaxUnitPrice,
+            Status = status,
+            Message = ResolveMessage(status, mode, request.Quantity, alreadyPurchasedQuantity, selectedQuantity, readResult),
+            ListingReadState = readResult?.ReadState ?? MarketBoardListingReadState.FreshComplete,
+            RawItemIdMismatchCounts = readResult?.RawItemIdMismatchCounts ?? new Dictionary<uint, int>(),
+            ReadableListingCount = readResult?.Listings.Count ?? rows.Count,
+            ReportedListingCount = readResult?.ReportedListingCount ?? rows.Count,
+            ListingCapacity = readResult?.ListingCapacity ?? rows.Count,
+            IsVisibleListingCacheTruncated = readResult?.IsListingCountTruncated == true,
+            RequestedQuantity = request.Quantity,
+            WouldBuyQuantity = selectedQuantity,
+            WouldSpendGil = selectedGil,
+            Rows = rows,
+        };
+    }
+
+    private static ulong SavingsUnderCeiling(MarketAcquisitionRequestView request, MarketBoardLiveListing listing) =>
+        listing.UnitPrice >= request.MaxUnitPrice ? 0UL : (ulong)(request.MaxUnitPrice - listing.UnitPrice) * listing.Quantity;
+
+    private static bool IsDust(MarketAcquisitionRequestView request, MarketBoardLiveListing listing) =>
+        listing.Quantity <= DustListingMaxQuantity && SavingsUnderCeiling(request, listing) < DustListingMinSavingsGil;
+
+    private static bool IsEligibleNonDust(MarketAcquisitionRequestView request, MarketBoardLiveListing listing) =>
+        listing.UnitPrice <= request.MaxUnitPrice &&
+        MarketAcquisitionPolicy.HqMatches(request.HqPolicy, listing.IsHq) &&
+        !IsDust(request, listing);
+
+    private static (List<MarketAcquisitionLiveCandidateRow> Rows, uint SelectedQuantity, uint SelectedGil) SelectListings(
+        MarketAcquisitionRequestView request,
+        string mode,
+        bool hasGilCap,
+        bool hasMaxQuantity,
+        MarketAcquisitionLinePurchaseBudget? targetBudget,
+        IReadOnlyList<MarketBoardLiveListing> realListings,
+        uint alreadyPurchasedQuantity,
+        uint alreadySpentGil,
+        ulong? remainingRunGil,
+        bool skipDust)
+    {
+        var selectedQuantity = 0u;
+        var selectedGil = 0u;
+        var rows = new List<MarketAcquisitionLiveCandidateRow>();
         foreach (var listing in realListings)
         {
             // The line's unit ceiling is the only price rule; ceilings are required, so no market-relative guard applies here.
@@ -280,6 +365,16 @@ public static class MarketAcquisitionLiveCandidatePlanner
             if (mode == "TargetQuantity" && runningTotalQuantity >= request.Quantity)
             {
                 rows.Add(Skipped(listing, "TargetSatisfied", "Target quantity is already satisfied by cheaper confirmed live listings.", selectedQuantity, selectedGil));
+                continue;
+            }
+
+            // A small remaining need is never dust-filtered: a larger listing would overshoot it.
+            var remainingNeed = mode == "TargetQuantity" ? request.Quantity - runningTotalQuantity : 0u;
+            if (skipDust && remainingNeed > DustListingMaxQuantity && IsDust(request, listing))
+            {
+                rows.Add(Skipped(listing, DustListingSkippedReason,
+                    $"Dust listing: {listing.Quantity:N0} unit(s) save {SavingsUnderCeiling(request, listing):N0} gil under the {request.MaxUnitPrice:N0} gil ceiling (below {DustListingMinSavingsGil:N0}); larger listings meet the remaining {remainingNeed:N0} in fewer purchases.",
+                    selectedQuantity, selectedGil));
                 continue;
             }
 
@@ -327,32 +422,7 @@ public static class MarketAcquisitionLiveCandidatePlanner
             });
         }
 
-        var status = ResolveStatus(
-            mode,
-            request.Quantity,
-            checked(alreadyPurchasedQuantity + selectedQuantity),
-            selectedQuantity,
-            rows,
-            readResult);
-        return new MarketAcquisitionLiveCandidatePlan
-        {
-            RemainingNeed = request.Quantity > alreadyPurchasedQuantity ? request.Quantity - alreadyPurchasedQuantity : 0,
-            CheapestSeenPrice = rows.Count == 0 ? null : rows.Min(row => row.LiveListing.UnitPrice),
-            SmallestStack = rows.Where(row => row.Reason == "TargetOverageExceeded").Select(row => (uint?)row.LiveListing.Quantity).Min(),
-            UnitPriceLimit = request.MaxUnitPrice,
-            Status = status,
-            Message = ResolveMessage(status, mode, request.Quantity, alreadyPurchasedQuantity, selectedQuantity, readResult),
-            ListingReadState = readResult?.ReadState ?? MarketBoardListingReadState.FreshComplete,
-            RawItemIdMismatchCounts = readResult?.RawItemIdMismatchCounts ?? new Dictionary<uint, int>(),
-            ReadableListingCount = readResult?.Listings.Count ?? rows.Count,
-            ReportedListingCount = readResult?.ReportedListingCount ?? rows.Count,
-            ListingCapacity = readResult?.ListingCapacity ?? rows.Count,
-            IsVisibleListingCacheTruncated = readResult?.IsListingCountTruncated == true,
-            RequestedQuantity = request.Quantity,
-            WouldBuyQuantity = selectedQuantity,
-            WouldSpendGil = selectedGil,
-            Rows = rows,
-        };
+        return (rows, selectedQuantity, selectedGil);
     }
 
     private static IEnumerable<MarketAcquisitionPlannedListing> FindPlannedListings(

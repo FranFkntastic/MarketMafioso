@@ -145,7 +145,11 @@ public sealed class MarketAcquisitionPlanPreparationService
             baselines,
             request.MinimumStopValueGil,
             request.ExhaustiveResearchMode,
-            request.MinimumStopCoveragePercent) with { AdvisoryListings = advisoryListings.Distinct().ToArray() };
+            request.MinimumStopCoveragePercent) with
+        {
+            AdvisoryListings = advisoryListings.Distinct().ToArray(),
+            SkipDustListings = request.SkipDustListings,
+        };
         var recommendedTargetLines = plan.Lines
             .Where(line => line.QuantityMode.Equals("TargetQuantity", StringComparison.OrdinalIgnoreCase))
             .ToArray();
@@ -290,6 +294,7 @@ public sealed record MarketAcquisitionPlanPreparationRequest
     public int MinimumStopValueGil { get; init; } = 5_000;
     public int MinimumStopCoveragePercent { get; init; } = 2;
     public bool ExhaustiveResearchMode { get; init; }
+    public bool SkipDustListings { get; init; }
     public MarketAcquisitionClaimView? Claim { get; init; }
     public string CurrentWorld { get; init; } = string.Empty;
     public DateTimeOffset PreparedAtUtc { get; init; } = DateTimeOffset.UtcNow;

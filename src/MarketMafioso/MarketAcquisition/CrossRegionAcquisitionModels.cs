@@ -80,7 +80,15 @@ public sealed class CrossRegionAcquisitionSession
     public CrossRegionCharacter? Primary { get; set; }
     public CrossRegionCharacter? Shopper { get; set; }
     public string TargetRegion { get; set; } = string.Empty;
+    /// <summary>Gil the funding courier moves to the shopper; 0 when the shopper's own carried gil covers the run.</summary>
     public int FundGil { get; set; }
+    /// <summary>
+    /// The courier carrier when it funds the shopper from gil it already carries (Quartermaster's carrier-sourced
+    /// transfer); null when the primary hands the gil over. Fixed at Start so a resubmit never changes the source.
+    /// </summary>
+    public CrossRegionCharacter? FundCarrier { get; set; }
+    /// <summary>Gil the run counted on the shopper already carrying above the travel reserve (negative: a reserve top-up).</summary>
+    public long ShopperGilCredit { get; set; }
     public string? FundRequestId { get; set; }
     public Guid? FundRunId { get; set; }
     public bool FundCompleted { get; set; }
@@ -361,6 +369,26 @@ public sealed class CrossRegionForwardWatch
     public DateTimeOffset? SettledAtUtc { get; set; }
 }
 
+/// <summary>
+/// A character's carried gil as this client last read it while that character was logged in. Gil only changes while
+/// a character is logged in, so a reading taken on this client stays true until the character plays elsewhere.
+/// </summary>
+public sealed class CrossRegionCarriedGilObservation
+{
+    public ulong LocalContentId { get; set; }
+    public uint HomeWorldId { get; set; }
+    public string CharacterName { get; set; } = string.Empty;
+    public ulong Gil { get; set; }
+    public DateTimeOffset ObservedAtUtc { get; set; }
+}
+
+/// <summary>Optional persistence for carried gil observations; a store without it credits only gil read this plugin session.</summary>
+public interface ICrossRegionGilObservationStore
+{
+    List<CrossRegionCarriedGilObservation> LoadGilObservations();
+    void SaveGilObservations(IReadOnlyList<CrossRegionCarriedGilObservation> observations);
+}
+
 /// <summary>Optional persistence for open forwards; a store without it follows forwards only for the current session.</summary>
 public interface ICrossRegionForwardStore
 {
@@ -369,10 +397,11 @@ public interface ICrossRegionForwardStore
 }
 
 /// <summary>Plugin-config file store; writes go to a temp file that atomically replaces the previous copy.</summary>
-public sealed class FileCrossRegionAcquisitionStore : ICrossRegionAcquisitionStore, ICrossRegionForwardStore
+public sealed class FileCrossRegionAcquisitionStore : ICrossRegionAcquisitionStore, ICrossRegionForwardStore, ICrossRegionGilObservationStore
 {
     public const string FileName = "cross-region-acquisition.json";
     public const string ForwardsFileName = "cross-region-forwards.json";
+    public const string GilObservationsFileName = "cross-region-carried-gil.json";
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -382,12 +411,14 @@ public sealed class FileCrossRegionAcquisitionStore : ICrossRegionAcquisitionSto
 
     private readonly string path;
     private readonly string forwardsPath;
+    private readonly string gilObservationsPath;
 
     public FileCrossRegionAcquisitionStore(string pluginConfigDirectory)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(pluginConfigDirectory);
         path = Path.Combine(pluginConfigDirectory, FileName);
         forwardsPath = Path.Combine(pluginConfigDirectory, ForwardsFileName);
+        gilObservationsPath = Path.Combine(pluginConfigDirectory, GilObservationsFileName);
     }
 
     public string FilePath => path;
@@ -418,6 +449,20 @@ public sealed class FileCrossRegionAcquisitionStore : ICrossRegionAcquisitionSto
     {
         ArgumentNullException.ThrowIfNull(forwards);
         Write(forwardsPath, forwards);
+    }
+
+    public List<CrossRegionCarriedGilObservation> LoadGilObservations()
+    {
+        if (!File.Exists(gilObservationsPath))
+            return [];
+        var json = File.ReadAllText(gilObservationsPath);
+        return string.IsNullOrWhiteSpace(json) ? [] : JsonSerializer.Deserialize<List<CrossRegionCarriedGilObservation>>(json, JsonOptions) ?? [];
+    }
+
+    public void SaveGilObservations(IReadOnlyList<CrossRegionCarriedGilObservation> observations)
+    {
+        ArgumentNullException.ThrowIfNull(observations);
+        Write(gilObservationsPath, observations);
     }
 
     private static void Write<T>(string target, T value)

@@ -115,13 +115,16 @@ public partial class MainWindow
 
         long gil = config.CrossRegionFundGil;
         ImGui.SetNextItemWidth(180);
-        if (DalamudGroupedIntegerInput.InputGroupedInt("Transfer gil##CrossRegionFundGil", ref gil, 0, 0))
+        if (DalamudGroupedIntegerInput.InputGroupedInt("Shopping gil##CrossRegionFundGil", ref gil, 0, 0))
         {
             config.CrossRegionFundGil = (int)Math.Clamp(gil, 0, CrossRegionAcquisitionCoordinator.MaxCarriedGil);
             config.Save();
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Exact carried gil to transfer from primary to shopper via courier (retainers are never touched; 0 skips gil transfer).");
+            ImGui.SetTooltip(
+                $"Carried gil the shopper needs to spend. What it already carries above the {CrossRegionAcquisitionCoordinator.TravelFeeReserveGil:N0} travel reserve counts toward it;\n" +
+                "the courier sends the rest, from the carrier's own gil when it holds enough, else from the logged-in character.\n" +
+                "Retainer gil is never touched; 0 skips the transfer.");
         if (acquisitionWorkspace.PreparedPlan is { Status: "Ready", PlannedGil: > 0 } plan && !acquisitionWorkspace.IsPreparedPlanStale())
         {
             ImGui.SameLine();
@@ -136,7 +139,7 @@ public partial class MainWindow
                 MatchPlan();
             if (!canMatch && !locked && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
                 ImGui.SetTooltip("Already matches the plan");
-            AgentReviewRegistry.RegisterLastButton("acquisition.cross-region.match-plan", "Set the transfer gil to the prepared plan's total", canMatch, MatchPlan);
+            AgentReviewRegistry.RegisterLastButton("acquisition.cross-region.match-plan", "Set the shopping gil to the prepared plan's total", canMatch, MatchPlan);
         }
         ImGui.EndDisabled();
 
@@ -145,11 +148,21 @@ public partial class MainWindow
         {
             var carrier = readiness.Status!.Carrier!;
             var bridge = readiness.Status.Bridge?.Label ?? "Ravana — Ul'dah";
-            var primary = readiness.Status.LoggedIn is { } loggedIn ? $"{loggedIn.CharacterName} carries {loggedIn.CarriedGil:N0} gil · " : string.Empty;
-            var transfer = config.CrossRegionFundGil > 0
-                ? $"{config.CrossRegionFundGil:N0} gil → {shopper!.Label}"
-                : $"No gil transfer → {shopper!.Label}";
-            ImGui.TextColored(ColSuccess, $"Ready · {primary}{transfer} · Carrier {carrier.CharacterName} ({carrier.FreeBagSlots} free slots) · {bridge}");
+            var funding = readiness.Funding;
+            var primary = funding?.Source == CrossRegionFundSource.Primary && readiness.Status.LoggedIn is { } loggedIn
+                ? $"{loggedIn.CharacterName} carries {loggedIn.CarriedGil:N0} gil · "
+                : string.Empty;
+            var held = funding is { NeededGil: > 0, ShopperGil: { } shopperGil } ? $"{shopper!.CharacterName} carries {shopperGil:N0} · " : string.Empty;
+            var transfer = funding switch
+            {
+                null or { NeededGil: 0 } => $"No gil transfer → {shopper!.Label}",
+                { TransferGil: 0 } => $"No transfer needed → {shopper!.Label}",
+                { Source: CrossRegionFundSource.Carrier } => $"{funding.TransferGil:N0} gil from {carrier.CharacterName} → {shopper!.Label}",
+                _ => $"{funding.TransferGil:N0} gil → {shopper!.Label}",
+            };
+            ImGui.TextColored(ColSuccess, $"Ready · {primary}{held}{transfer} · Carrier {carrier.CharacterName} ({carrier.FreeBagSlots} free slots) · {bridge}");
+            if (funding?.ShopperGilObservedAtUtc is { } seenAt && funding.NeededGil > 0 && ImGui.IsItemHovered())
+                ImGui.SetTooltip($"{shopper!.CharacterName}'s carried gil as last read on this client, {FormatCrossRegionAge(DateTimeOffset.UtcNow - seenAt)} ago.");
         }
         else if (readiness.BlockerCode == CrossRegionAcquisitionCoordinator.BlockerShopperNotPaired && shopper is not null &&
                  readiness.Status?.Carrier is { CharacterName.Length: > 0 } carrier)
@@ -548,4 +561,10 @@ public partial class MainWindow
         var result = CrossRegion.Start(new CrossRegionStartRequest(shopper, region, config.CrossRegionFundGil, document, baselines));
         crossRegionActionMessage = result.Success ? null : result.Message;
     }
+
+    private static string FormatCrossRegionAge(TimeSpan age) =>
+        age.TotalMinutes < 1 ? "moments"
+        : age.TotalHours < 1 ? $"{age.TotalMinutes:N0}m"
+        : age.TotalHours < 48 ? $"{age.TotalHours:N1}h"
+        : $"{age.TotalDays:N1}d";
 }

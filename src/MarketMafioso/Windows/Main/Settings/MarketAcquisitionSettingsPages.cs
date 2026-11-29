@@ -173,6 +173,9 @@ internal sealed class MarketAcquisitionSettingsPages
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip("Savings are (unit ceiling - unit price) times quantity for planned and eligible advisory buy-below listings, not planned spend or guaranteed purchases. Recommended routes skip only when all applicable floors are missed. 0 disables this floor. Current world, all-world sweeps and exhaustive research are exempt. Applies when preparing a plan.");
         }
+        DrawCheckbox(context, "Skip dust listings",
+            $"Target lines pass over listings of {MarketAcquisitionLiveCandidatePlanner.DustListingMaxQuantity:N0} or fewer units saving under {MarketAcquisitionLiveCandidatePlanner.DustListingMinSavingsGil:N0} gil below the unit ceiling, when larger listings on the same board still meet the target and more than {MarketAcquisitionLiveCandidatePlanner.DustListingMaxQuantity:N0} units remain. Applies when preparing a plan.",
+            () => config.MarketAcquisitionSkipDustListings, value => config.MarketAcquisitionSkipDustListings = value);
     }
 
     private void DrawDiagnostics(SettingsPageContext context)

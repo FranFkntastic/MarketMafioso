@@ -97,6 +97,8 @@ public sealed record MarketAcquisitionPlan
     public int MinimumStopValueGil { get; init; } = 5_000;
     public int MinimumStopCoveragePercent { get; init; } = 2;
     public bool ExhaustiveResearchMode { get; init; }
+    // False on plans prepared before the setting existed, so those keep buying every eligible listing.
+    public bool SkipDustListings { get; init; }
     public uint RunSpendCap { get; init; }
     // Shared by record copies and recovery plans; only a new finalization creates a new ledger.
     public MarketAcquisitionRunSpendLedger RunSpend { get; init; } = new();
