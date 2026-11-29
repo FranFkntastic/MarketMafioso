@@ -1128,7 +1128,7 @@ public sealed partial class CrossRegionAcquisitionCoordinator
                 return;
             settlingFailure = null;
             // A run refused for its destination moved nothing: a direct delivery falls back to the primary once.
-            if (string.Equals(run.State, "Refused", StringComparison.OrdinalIgnoreCase) && DirectRouteOf(leg) is not null &&
+            if (string.Equals(run.State, "Refused", StringComparison.OrdinalIgnoreCase) && HasDirectPlan(leg) &&
                 IsDestinationRefusal(run.Code) && run.CustodyUnits == 0 && run.CustodyGil == 0)
             {
                 FallBackToPrimary(leg, run.Code ?? run.State, run.Detail ?? "no detail");
@@ -1476,10 +1476,12 @@ public sealed partial class CrossRegionAcquisitionCoordinator
         session.HaulRequestId = CrossRegionAcquisitionSession.HaulRequestIdFor(session.SessionId, session.HaulAttempt, session.CycleNumber);
         session.HaulRunId = null;
         session.HaulManifest = manifest.ToList();
-        session.HaulDirect = DirectRouteFor(manifest, [], shopper, "The return haul");
+        session.HaulDirect = DirectRouteFor(manifest, [], shopper, "The return haul", allowMultiDropoff: true, out var multiDropoff);
+        session.HaulMultiDropoff = multiDropoff;
         submitFailingSinceUtc = null;
-        SetPhase(CrossRegionAcquisitionPhase.HaulingToPrimary,
-            $"Hauling {manifest.Sum(line => (long)line.Quantity):N0} item(s) {(session.HaulDirect is null ? "back" : "straight")} to {DestinationOf(CourierLeg.Haul).Label}.");
+        SetPhase(CrossRegionAcquisitionPhase.HaulingToPrimary, session.HaulMultiDropoff is { } multi
+            ? $"Hauling {manifest.Sum(line => (long)line.Quantity):N0} item(s) in one trip: {MultiDropoffText(multi)}."
+            : $"Hauling {manifest.Sum(line => (long)line.Quantity):N0} item(s) {(session.HaulDirect is null ? "back" : "straight")} to {DestinationOf(CourierLeg.Haul).Label}.");
         SubmitCourier(CourierLeg.Haul);
     }
 
@@ -1563,6 +1565,7 @@ public sealed partial class CrossRegionAcquisitionCoordinator
             // A carrier-funded leg delivers gil the carrier already carries; the primary trades nothing.
             CourierLeg.Fund => new QuartermasterCourierTransferRequest(requestId, (session.FundCarrier ?? session.Primary).ToCourier(), session.Shopper.ToCourier(),
                 session.FundGil, [], ReturnOwner: false, ReturnDestinationHome: true, ReturnCarrier: true),
+            CourierLeg.Haul when session.HaulMultiDropoff is { } multiDropoff => MultiDropoffHaulRequest(requestId, multiDropoff),
             CourierLeg.Haul => new QuartermasterCourierTransferRequest(requestId, session.Shopper.ToCourier(), DestinationOf(leg).ToCourier(), 0,
                 session.HaulDirect is { } haulDirect ? ToCourierItems(haulDirect) : ToCourierItems(session.HaulManifest),
                 ReturnOwner: false, ReturnDestinationHome: session.HaulDirect is not null, ReturnCarrier: true),
@@ -1641,7 +1644,7 @@ public sealed partial class CrossRegionAcquisitionCoordinator
             if (ack.ErrorCode == CodeCourierAlreadyRunning && WaitForOpenForward(requestId))
                 return;
             forwardBusySinceUtc = null;
-            if (DirectRouteOf(leg) is not null && IsDestinationRefusal(ack.ErrorCode))
+            if (HasDirectPlan(leg) && IsDestinationRefusal(ack.ErrorCode))
             {
                 // The planner refused the destination before anything moved: the same goods go to the primary once.
                 FallBackToPrimary(leg, ack.ErrorCode!, ack.Message ?? ack.ErrorCode!);
@@ -1666,7 +1669,9 @@ public sealed partial class CrossRegionAcquisitionCoordinator
         session.LastMessage = leg switch
         {
             CourierLeg.Fund => $"Courier accepted the {session.FundGil:N0} gil transfer to {session.Shopper.Label}.",
-            CourierLeg.Haul => $"Courier accepted the return haul to {DestinationOf(leg).Label}.",
+            CourierLeg.Haul => session.HaulMultiDropoff is { } multi
+                ? $"Courier accepted the return haul to {JoinAnd((multi.PrimaryItems.Count > 0 ? [session.Primary.Label] : Array.Empty<string>()).Concat(multi.Deliveries.Select(route => route.Destination.Label)))}."
+                : $"Courier accepted the return haul to {DestinationOf(leg).Label}.",
             _ => $"Courier accepted the collection from {collection!.Source.Label}.",
         };
         Save();
@@ -1801,11 +1806,15 @@ public sealed partial class CrossRegionAcquisitionCoordinator
             return $"Cycle {session.CycleNumber}: bought {session.CyclePurchasedUnits:N0} item(s), " +
                    (session.HaulDirect is { } cycleDirect
                        ? $"delivered {returned:N0} straight to {cycleDirect.Destination.Label}."
-                       : $"returned {returned:N0} to {session.Primary?.Label}.");
+                       : session.HaulMultiDropoff is { } cycleMulti
+                           ? $"delivered {MultiDropoffText(cycleMulti)}."
+                           : $"returned {returned:N0} to {session.Primary?.Label}.");
         return $"Done: funded {session.FundGil:N0} gil, bought {session.PurchasedUnits:N0} item(s) for {session.TotalSpentGil:N0} gil, " +
                (session.HaulDirect is { } direct
                    ? $"delivered {returned:N0} item(s) straight to {direct.Destination.Label}."
-                   : $"returned {returned:N0} item(s) to {session.Primary?.Label}.");
+                   : session.HaulMultiDropoff is { } multi
+                       ? $"delivered {MultiDropoffText(multi)}."
+                       : $"returned {returned:N0} item(s) to {session.Primary?.Label}.");
     }
 
     private string PausedMessage(string reason) =>
