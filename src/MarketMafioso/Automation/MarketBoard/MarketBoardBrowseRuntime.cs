@@ -88,6 +88,12 @@ public interface IMarketBoardBrowseRuntime
     /// <summary>The server-imposed market-board lockout that only a logout followed by a login clears.</summary>
     MarketBoardLockoutStatus Lockout { get; }
 
+    /// <summary>
+    /// Time left before another item-browse RequestData may be sent. The server rejects back-to-back browses
+    /// (status 0x70000003) when they arrive faster than its per-session cooldown.
+    /// </summary>
+    TimeSpan RequestSpacingRemaining => TimeSpan.Zero;
+
     bool TryBegin(
         MarketBoardBrowseOwner owner,
         uint itemId,
@@ -116,6 +122,9 @@ internal interface IHeadlessMarketBoardBrowseRuntime : IMarketBoardBrowseRuntime
 internal static class MarketBoardBrowseTimeoutPolicy
 {
     public static readonly TimeSpan InactivityTimeout = TimeSpan.FromSeconds(15);
+
+    // The market-board server answers a RequestData sent ~1.2-1.8s after the previous one with 0x70000003.
+    public static readonly TimeSpan MinimumRequestSpacing = TimeSpan.FromMilliseconds(1800);
 
     public static TimeSpan GetInactivityTimeout(MarketBoardBrowseOwner owner) =>
         owner == MarketBoardBrowseOwner.RemoteAccessProbe
@@ -156,6 +165,7 @@ internal sealed class MarketBoardBrowseOperationGate
     private long operationSequence;
     private MarketBoardBrowseSnapshot snapshot = MarketBoardBrowseSnapshot.Idle;
     private readonly HashSet<byte> continuationTokens = [];
+    private DateTimeOffset? lastRequestAtUtc;
 
     public MarketBoardBrowseOperationGate(
         Func<DateTimeOffset>? getUtcNow = null,
@@ -231,6 +241,18 @@ internal sealed class MarketBoardBrowseOperationGate
         {
             lock (sync)
                 return snapshot;
+        }
+    }
+
+    public TimeSpan GetRequestSpacingRemaining(TimeSpan minimumSpacing)
+    {
+        lock (sync)
+        {
+            if (lastRequestAtUtc is not { } last)
+                return TimeSpan.Zero;
+
+            var remaining = minimumSpacing - (getUtcNow() - last);
+            return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
         }
     }
 
@@ -435,6 +457,8 @@ internal sealed class MarketBoardBrowseOperationGate
     {
         lock (sync)
         {
+            // Every RequestData counts toward the server cooldown, owned or not (manual searches included).
+            lastRequestAtUtc = getUtcNow();
             if (!snapshot.IsActive)
                 return;
 
