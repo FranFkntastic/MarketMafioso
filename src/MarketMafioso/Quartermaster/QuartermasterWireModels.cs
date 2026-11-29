@@ -549,7 +549,8 @@ public sealed record QuartermasterCourierStatus(
     QuartermasterCourierCarrier? Carrier,
     QuartermasterCourierBridge? Bridge,
     ImmutableArray<QuartermasterCourierRosterEntry> Roster,
-    QuartermasterCourierRun? Run);
+    QuartermasterCourierRun? Run,
+    bool SupportsMultiDropoff = false);
 
 /// <summary>RetainerId (courierTransferToRetainer.v1): deposit these units into that retainer of the destination; null keeps them in its bags.</summary>
 public sealed record QuartermasterCourierItem(
@@ -567,7 +568,16 @@ public sealed record QuartermasterCourierTransferRequest(
     ImmutableArray<QuartermasterCourierItem> Items,
     bool ReturnOwner,
     bool ReturnDestinationHome,
-    bool ReturnCarrier);
+    bool ReturnCarrier,
+    IReadOnlyList<QuartermasterCourierTransferDelivery>? ExtraDeliveries = null);
+
+/// <summary>
+/// One more drop-off of a single-pickup courier transfer (multi-dropoff): the same destination and items as the
+/// request's own, delivered on the same trip. Sent only when Quartermaster reports SupportsMultiDropoff.
+/// </summary>
+public sealed record QuartermasterCourierTransferDelivery(
+    QuartermasterCourierCharacter Destination,
+    ImmutableArray<QuartermasterCourierItem> Items);
 
 public static class QuartermasterCourierAckStatuses
 {
@@ -620,6 +630,8 @@ internal sealed class QuartermasterCourierStatusWire
     public QuartermasterCourierBridgeWire? Bridge { get; init; }
     public List<QuartermasterCourierRosterEntryWire>? Roster { get; init; }
     public QuartermasterCourierRunWire? Run { get; init; }
+    /// <summary>Absent from Quartermaster builds without multi-dropoff transfers.</summary>
+    public bool? SupportsMultiDropoff { get; init; }
 }
 
 internal sealed class QuartermasterCourierLoggedInWire
@@ -742,6 +754,15 @@ internal sealed class QuartermasterCourierTransferRequestWire
     public bool ReturnOwner { get; init; }
     public bool ReturnDestinationHome { get; init; }
     public bool ReturnCarrier { get; init; }
+    // Omitted when null, so a single-destination request is the payload (and request hash) it always was.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<QuartermasterCourierTransferDeliveryWire>? ExtraDeliveries { get; init; }
+}
+
+internal sealed class QuartermasterCourierTransferDeliveryWire
+{
+    public QuartermasterCourierCharacterWire Destination { get; init; } = new();
+    public List<QuartermasterCourierItemWire> Items { get; init; } = [];
 }
 
 internal sealed class QuartermasterCourierAcknowledgementWire

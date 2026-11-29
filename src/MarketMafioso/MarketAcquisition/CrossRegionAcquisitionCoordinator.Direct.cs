@@ -19,10 +19,17 @@ namespace MarketMafioso.MarketAcquisition;
 /// Quartermaster's forward carries every other character's share on in one courier run, which costs the same trades
 /// as splitting the pickup would. Counted stock already on its home character is not collected at all.
 ///
+/// Multi-dropoff: when Quartermaster reports SupportsMultiDropoff, a mixed return haul (the primary's share plus other
+/// characters' shares, or several other characters' shares) goes out as one single-pickup transfer instead: the
+/// primary's share (and anything that cannot be routed: a home outside the courier roster, the source's own homes,
+/// units no home takes) to the primary's bags, every routable character's share straight into its planned home
+/// retainers as an extra drop-off. Those units count as delivered directly, so the stow only stows the primary's share
+/// and never forwards them. Without SupportsMultiDropoff the haul goes to the primary as before.
+///
 /// Journaling: the route (destination and per-retainer units) is persisted with the leg's request id before the
 /// courier sees it, so a replay sends the identical request. A direct delivery refused for its destination (before
 /// anything moved) is recorded, logged and resent to the primary once under a new request id; it is never retried
-/// towards R. Any other refusal or failure keeps the leg's usual handling and is never resent. Only a completed run
+/// towards R. A multi-dropoff haul refused that way is resent once, whole, as the plain haul to the primary. Any other refusal or failure keeps the leg's usual handling and is never resent. Only a completed run
 /// counts as delivered there.
 /// </summary>
 public sealed partial class CrossRegionAcquisitionCoordinator
@@ -31,6 +38,7 @@ public sealed partial class CrossRegionAcquisitionCoordinator
     public const string CodeDirectMixedConsignment = "DirectMixedConsignment";
     public const string CodeDirectPlanUnavailable = "DirectPlanUnavailable";
     public const string CodeDirectDestinationNotInRoster = "DirectDestinationNotInRoster";
+    public const string CodeDirectMultiDropoff = "DirectMultiDropoff";
     public const string CodeForwardNotObserved = "ForwardNotObserved";
     public const string CodeRetrievalWouldTakeHomeStock = "RetrievalWouldTakeHomeStock";
     public const string CodeForwardStillRunning = "ForwardStillRunning";
@@ -94,7 +102,49 @@ public sealed partial class CrossRegionAcquisitionCoordinator
         _ => null,
     };
 
+    /// <summary>Every direct route of a leg: the single direct route, or each other character's drop-off of a multi-dropoff haul.</summary>
+    private IReadOnlyList<CrossRegionDirectRoute> DirectRoutesOf(CourierLeg leg) =>
+        leg == CourierLeg.Haul && session.HaulMultiDropoff is { } multi ? multi.Deliveries
+        : DirectRouteOf(leg) is { } route ? [route]
+        : [];
+
+    /// <summary>The leg delivers at least part of its goods straight to another character's homes.</summary>
+    private bool HasDirectPlan(CourierLeg leg) => DirectRoutesOf(leg).Count > 0;
+
     private CrossRegionCharacter DestinationOf(CourierLeg leg) => DirectRouteOf(leg)?.Destination ?? session.Primary!;
+
+    private static List<CrossRegionManifestLine> RouteLines(CrossRegionDirectRoute route) =>
+        MergeByVariant(route.Items.Select(item => new CrossRegionManifestLine(item.ItemId, item.ItemName, item.IsHq, item.Quantity)));
+
+    private static ulong Units(IEnumerable<CrossRegionManifestLine> lines) => lines.Aggregate(0UL, (total, line) => total + line.Quantity);
+
+    /// <summary>
+    /// The multi-dropoff haul as one courier transfer: the primary's share as the request's own destination (bags only),
+    /// each other character's share as an extra drop-off into its planned retainers. When the primary takes nothing the
+    /// first other character is the request's own destination.
+    /// </summary>
+    private QuartermasterCourierTransferRequest MultiDropoffHaulRequest(string requestId, CrossRegionMultiDropoff multi)
+    {
+        var drops = new List<(CrossRegionCharacter Destination, ImmutableArray<QuartermasterCourierItem> Items)>();
+        if (multi.PrimaryItems.Count > 0)
+            drops.Add((session.Primary!, ToCourierItems(multi.PrimaryItems)));
+        drops.AddRange(multi.Deliveries.Select(route => (route.Destination, ToCourierItems(route))));
+        var first = drops[0];
+        return new QuartermasterCourierTransferRequest(requestId, session.Shopper!.ToCourier(), first.Destination.ToCourier(), 0, first.Items,
+            ReturnOwner: false, ReturnDestinationHome: multi.PrimaryItems.Count == 0, ReturnCarrier: true,
+            ExtraDeliveries: drops.Skip(1).Select(drop => new QuartermasterCourierTransferDelivery(drop.Destination.ToCourier(), drop.Items)).ToList());
+    }
+
+    /// <summary>"X item(s) directly to R and Y item(s) to the primary", for status lines and the haul summary.</summary>
+    private string MultiDropoffText(CrossRegionMultiDropoff multi) =>
+        JoinAnd(multi.Deliveries.Select(route => $"{Units(RouteLines(route)):N0} item(s) directly to {route.Destination.Label}")
+            .Concat(multi.PrimaryItems.Count > 0 ? [$"{Units(multi.PrimaryItems):N0} item(s) to {session.Primary?.Label}"] : []));
+
+    private static string JoinAnd(IEnumerable<string> parts)
+    {
+        var list = parts.ToList();
+        return list.Count <= 1 ? string.Join(string.Empty, list) : $"{string.Join(", ", list.Take(list.Count - 1))} and {list[^1]}";
+    }
 
     private static ImmutableArray<QuartermasterCourierItem> ToCourierItems(CrossRegionDirectRoute route) =>
         route.Items.Select(item => new QuartermasterCourierItem(item.ItemId, item.ItemName, item.IsHq, (int)Math.Min(item.Quantity, int.MaxValue), item.RetainerId))
@@ -202,8 +252,22 @@ public sealed partial class CrossRegionAcquisitionCoordinator
         IReadOnlyList<CrossRegionManifestLine> consignment,
         IReadOnlyList<CrossRegionManifestLine> delivered,
         CrossRegionCharacter source,
-        string what)
+        string what) =>
+        DirectRouteFor(consignment, delivered, source, what, allowMultiDropoff: false, out _);
+
+    /// <summary>
+    /// As above; with <paramref name="allowMultiDropoff"/> a mixed consignment may instead get a multi-dropoff plan
+    /// (<paramref name="multiDropoff"/>, the route then null) when Quartermaster reports SupportsMultiDropoff.
+    /// </summary>
+    private CrossRegionDirectRoute? DirectRouteFor(
+        IReadOnlyList<CrossRegionManifestLine> consignment,
+        IReadOnlyList<CrossRegionManifestLine> delivered,
+        CrossRegionCharacter source,
+        string what,
+        bool allowMultiDropoff,
+        out CrossRegionMultiDropoff? multiDropoff)
     {
+        multiDropoff = null;
         if (!DirectDeliveryEnabled || consignment.Count == 0 || PlanArrival(consignment, delivered, what) is not { } shares)
             return null;
         var remote = shares.Values.SelectMany(share => share.Remotes.Select(part => (Share: share, Part: part))).ToList();
@@ -213,6 +277,11 @@ public sealed partial class CrossRegionAcquisitionCoordinator
         var primary = session.Primary!;
         if (homes.Count > 1 || shares.Values.Any(share => share.RemoteUnits < share.Quantity))
         {
+            if (allowMultiDropoff && MultiDropoffFor(shares, remote, source, what) is { } multi)
+            {
+                multiDropoff = multi;
+                return null;
+            }
             log($"{CodeDirectMixedConsignment}: {what} goes to {primary.Label} in one trip; " +
                 string.Join(", ", remote.Select(entry => $"{entry.Part.Units} {entry.Share.Variant} for {entry.Part.Home.Label}")) +
                 " follow from there after the stow.", null);
@@ -229,6 +298,62 @@ public sealed partial class CrossRegionAcquisitionCoordinator
             return null;
         }
         return new CrossRegionDirectRoute { Destination = home, Items = remote.SelectMany(entry => entry.Part.Retainers).ToList() };
+    }
+
+    /// <summary>
+    /// A multi-dropoff plan for a mixed consignment, or null (it then goes to the primary as before) when Quartermaster
+    /// does not report SupportsMultiDropoff or none of the other characters is a courier destination. Each other
+    /// character in the courier roster (not the primary, the source or the carrier) gets its planned retainer units;
+    /// everything else stays in the primary's share.
+    /// </summary>
+    private CrossRegionMultiDropoff? MultiDropoffFor(
+        Dictionary<(uint ItemId, bool IsHq), ArrivalShare> shares,
+        List<(ArrivalShare Share, RemoteShare Part)> remote,
+        CrossRegionCharacter source,
+        string what)
+    {
+        if (!courier.TryGetCourierStatus(out var status, out _) || status is not { SupportsMultiDropoff: true })
+            return null;
+        var primary = session.Primary!;
+        var routable = new List<CrossRegionCharacter>();
+        foreach (var home in remote.Select(entry => entry.Part.Home).DistinctBy(home => (home.LocalContentId, home.HomeWorldId)))
+        {
+            if (!home.Matches(primary) && !home.Matches(source) &&
+                status.Roster.FirstOrDefault(row => row.LocalContentId == home.LocalContentId && row.HomeWorldId == home.HomeWorldId) is { IsCarrier: false })
+            {
+                routable.Add(home);
+                continue;
+            }
+            log($"{CodeDirectDestinationNotInRoster}: " +
+                string.Join(", ", remote.Where(entry => entry.Part.Home.Matches(home)).Select(entry => $"{entry.Part.Units} {entry.Share.Variant}")) +
+                $" for {home.Label} in {what.ToLowerInvariant()} go to {primary.Label}; {home.Label} is not a courier destination in Quartermaster's roster.", null);
+        }
+        var deliveries = routable
+            .Select(home => new CrossRegionDirectRoute
+            {
+                Destination = home,
+                Items = remote.Where(entry => entry.Part.Home.Matches(home)).SelectMany(entry => entry.Part.Retainers).Where(item => item.Quantity > 0).ToList(),
+            })
+            .Where(route => route.Items.Count > 0)
+            .ToList();
+        if (deliveries.Count == 0)
+            return null;
+        // The primary keeps every unit no drop-off carries: its own share, unroutable homes and units no home takes.
+        var routed = deliveries.SelectMany(route => route.Items)
+            .GroupBy(item => (item.ItemId, item.IsHq))
+            .ToDictionary(group => group.Key, group => group.Aggregate(0UL, (total, item) => total + item.Quantity));
+        var primaryItems = shares.Values
+            .Select(share => new CrossRegionManifestLine(share.ItemId, share.ItemName, share.IsHq,
+                (uint)(share.Quantity - Math.Min(share.Quantity, routed.GetValueOrDefault((share.ItemId, share.IsHq))))))
+            .Where(line => line.Quantity > 0)
+            .ToList();
+        var drops = deliveries.Select(route => $"{route.Destination.Label} <- " + string.Join(", ", route.Items.Select(item =>
+            $"{item.Quantity} {item.ItemName}{(item.IsHq ? " HQ" : string.Empty)} -> {item.RetainerName ?? $"retainer {item.RetainerId}"}")));
+        if (primaryItems.Count > 0)
+            drops = drops.Append($"{primary.Label} <- " + string.Join(", ", primaryItems.Select(line =>
+                $"{line.Quantity} {line.ItemName}{(line.IsHq ? " HQ" : string.Empty)}")) + " (bags, then the stow)");
+        log($"{CodeDirectMultiDropoff}: {what} goes out in one courier trip with several drop-offs: {string.Join("; ", drops)}.", null);
+        return new CrossRegionMultiDropoff { PrimaryItems = primaryItems, Deliveries = deliveries };
     }
 
     /// <summary>
@@ -373,17 +498,22 @@ public sealed partial class CrossRegionAcquisitionCoordinator
     /// </summary>
     private void FallBackToPrimary(CourierLeg leg, string code, string detail)
     {
-        var route = DirectRouteOf(leg)!;
+        var routes = DirectRoutesOf(leg);
+        var multi = leg == CourierLeg.Haul && session.HaulMultiDropoff is not null;
         var primary = session.Primary!;
+        foreach (var route in routes)
         foreach (var group in route.Items.GroupBy(item => (item.ItemId, item.IsHq)))
             session.DirectFallbacks.Add(new(group.Key.ItemId, group.First().ItemName, route.Destination.Label,
                 (uint)Math.Min(group.Aggregate(0UL, (total, item) => total + item.Quantity), uint.MaxValue), code));
-        log($"{code}: Quartermaster refused delivering {LegNoun(leg)} straight to {route.Destination.Label} " +
-            $"({string.Join(", ", route.Items.Select(item => $"{item.Quantity} {item.ItemName}{(item.IsHq ? " HQ" : string.Empty)} → {item.RetainerName ?? $"retainer {item.RetainerId}"}"))}): " +
-            $"{detail} Nothing moved; it goes to {primary.Label} instead.", null);
+        var destinations = JoinAnd(routes.Select(route => route.Destination.Label));
+        var lines = string.Join("; ", routes.Select(route => (routes.Count > 1 ? $"{route.Destination.Label}: " : string.Empty) +
+            string.Join(", ", route.Items.Select(item => $"{item.Quantity} {item.ItemName}{(item.IsHq ? " HQ" : string.Empty)} → {item.RetainerName ?? $"retainer {item.RetainerId}"}"))));
+        log($"{code}: Quartermaster refused delivering {LegNoun(leg)} straight to {destinations} ({lines}): " +
+            $"{detail} Nothing moved; {(multi ? "the whole haul" : "it")} goes to {primary.Label} instead.", null);
         if (leg == CourierLeg.Haul)
         {
             session.HaulDirect = null;
+            session.HaulMultiDropoff = null;
             session.HaulAttempt++;
             session.HaulRequestId = CrossRegionAcquisitionSession.HaulRequestIdFor(session.SessionId, session.HaulAttempt, session.CycleNumber);
             session.HaulRunId = null;
@@ -400,13 +530,14 @@ public sealed partial class CrossRegionAcquisitionCoordinator
         awaitingRunAppearanceSinceUtc = null;
         nextSubmitRetryUtc = DateTimeOffset.MinValue;
         session.CourierPhaseSummary = null;
-        session.LastMessage = $"Delivering to {primary.Label} instead of {route.Destination.Label} ({code}).";
+        session.LastMessage = $"Delivering to {primary.Label} instead of {destinations} ({code}).";
         Save();
     }
 
     /// <summary>Where a failed direct leg's goods may be, for its failure message.</summary>
-    private string DirectFailureNote(CourierLeg leg) => DirectRouteOf(leg) is { } route
-        ? $" Delivered goods may already be in {route.Destination.CharacterName}'s bags or retainers."
+    private string DirectFailureNote(CourierLeg leg) => DirectRoutesOf(leg) is { Count: > 0 } routes
+        ? $" Delivered goods may already be in {JoinAnd(routes.Select(route => route.Destination.CharacterName))}'s bags or retainers" +
+          (leg == CourierLeg.Haul && session.HaulMultiDropoff is { PrimaryItems.Count: > 0 } ? $", or {session.Primary?.CharacterName}'s bags." : ".")
         : string.Empty;
 
     // ---- What reached the homes directly ------------------------------------------------------
@@ -414,6 +545,9 @@ public sealed partial class CrossRegionAcquisitionCoordinator
     /// <summary>Units the courier confirmed delivered straight to their homes: completed direct legs only.</summary>
     private List<(CrossRegionCharacter Destination, CrossRegionManifestLine Line)> DirectDeliveries() =>
         (session.HaulDelivered && session.HaulDirect is { } haul ? session.HaulManifest.Select(line => (haul.Destination, line)) : [])
+            .Concat(session.HaulDelivered && session.HaulMultiDropoff is { } multi
+                ? multi.Deliveries.SelectMany(route => RouteLines(route).Select(line => (route.Destination, line)))
+                : [])
             .Concat(session.Collections
                 .Where(collection => collection.State == CrossRegionCollectionState.Completed && collection.Direct is not null)
                 .SelectMany(collection => collection.Manifest.Select(line => (collection.Direct!.Destination, line))))

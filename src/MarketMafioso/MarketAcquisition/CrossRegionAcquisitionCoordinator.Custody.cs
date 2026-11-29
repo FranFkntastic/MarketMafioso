@@ -1443,6 +1443,7 @@ public sealed partial class CrossRegionAcquisitionCoordinator
         session.HaulRunId = null;
         session.HaulManifest = [];
         session.HaulDirect = null;
+        session.HaulMultiDropoff = null;
         session.HaulDelivered = false;
         session.DeliverySummary = null;
         session.Stow = null;
@@ -1701,10 +1702,10 @@ public sealed partial class CrossRegionAcquisitionCoordinator
 
     /// <summary>
     /// What this run put into the primary's bags: the delivered haul plus every completed collection, except legs
-    /// delivered straight to another character.
+    /// delivered straight to another character. Of a multi-dropoff haul only the primary's share counts.
     /// </summary>
     private List<CrossRegionManifestLine> DeliveredItems() => MergeByVariant(
-        (session.HaulDelivered && session.HaulDirect is null ? session.HaulManifest : [])
+        (session.HaulDelivered && session.HaulDirect is null ? session.HaulMultiDropoff?.PrimaryItems ?? session.HaulManifest : [])
             .Concat(session.Collections
                 .Where(collection => collection.State == CrossRegionCollectionState.Completed && collection.Direct is null)
                 .SelectMany(collection => collection.Manifest)));

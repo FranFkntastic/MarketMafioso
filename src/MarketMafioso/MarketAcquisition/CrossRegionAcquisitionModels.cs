@@ -154,6 +154,13 @@ public sealed class CrossRegionAcquisitionSession
     /// goes straight there instead of to the primary. Cleared (with a new request id) when that delivery is refused.
     /// </summary>
     public CrossRegionDirectRoute? HaulDirect { get; set; }
+    /// <summary>
+    /// Set before the haul is submitted when a mixed haul goes out as one multi-dropoff courier transfer: the
+    /// primary's share (and anything that cannot be routed) to the primary, each other roster character's share
+    /// straight into its home retainers. Never set together with <see cref="HaulDirect"/>. Cleared (with a new request
+    /// id) when Quartermaster refuses it for a destination; null on sessions persisted before multi-dropoff.
+    /// </summary>
+    public CrossRegionMultiDropoff? HaulMultiDropoff { get; set; }
     /// <summary>Direct deliveries Quartermaster refused before anything moved; those units went to the primary instead.</summary>
     public List<CrossRegionLineOutcome> DirectFallbacks { get; set; } = [];
     /// <summary>Counted stock left where it is because its source is the item's home character.</summary>
@@ -297,6 +304,19 @@ public sealed class CrossRegionDirectRoute
 {
     public CrossRegionCharacter Destination { get; set; } = new(0, 0, string.Empty, string.Empty);
     public List<CrossRegionDirectItem> Items { get; set; } = [];
+}
+
+/// <summary>
+/// A mixed return haul delivered in one single-pickup, multi-dropoff courier transfer (Quartermaster
+/// SupportsMultiDropoff). The primary's units stay in its bags for the delivered stow; every other character's units
+/// are deposited into its planned home retainers and are reported as delivered directly, never stowed or forwarded.
+/// </summary>
+public sealed class CrossRegionMultiDropoff
+{
+    /// <summary>Units for the primary's bags: its own share plus anything not routed elsewhere. May be empty.</summary>
+    public List<CrossRegionManifestLine> PrimaryItems { get; set; } = [];
+    /// <summary>One route per other character, in the plan's fill order.</summary>
+    public List<CrossRegionDirectRoute> Deliveries { get; set; } = [];
 }
 
 public sealed record CrossRegionRetrievalItem(uint ItemId, string ItemName, int TargetQuantity, int ShortageQuantity);

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
 using System.Text.Json;
@@ -241,6 +242,11 @@ public sealed partial class QuartermasterIpcClient : IQuartermasterCourierClient
             error = "Courier items need an item id and a positive quantity.";
         else if (request.GilAmount == 0 && request.Items.IsDefaultOrEmpty)
             error = "Courier transfer must move gil or items.";
+        else if (request.ExtraDeliveries?.FirstOrDefault(delivery =>
+                     delivery.Destination.LocalContentId == 0 || delivery.Destination.HomeWorldId == 0 ||
+                     delivery.Destination.LocalContentId == request.Source.LocalContentId ||
+                     delivery.Items.IsDefaultOrEmpty || delivery.Items.Any(item => item.ItemId == 0 || item.Quantity <= 0)) is not null)
+            error = "Each extra courier drop-off needs a known destination other than the source and items with positive quantities.";
         return error.Length == 0;
     }
 
@@ -252,18 +258,29 @@ public sealed partial class QuartermasterIpcClient : IQuartermasterCourierClient
         Source = ToCourierWire(request.Source),
         Destination = ToCourierWire(request.Destination),
         GilAmount = request.GilAmount,
-        Items = (request.Items.IsDefault ? [] : request.Items).Select(item => new QuartermasterCourierItemWire
+        Items = ToCourierWire(request.Items),
+        ReturnOwner = request.ReturnOwner,
+        ReturnDestinationHome = request.ReturnDestinationHome,
+        ReturnCarrier = request.ReturnCarrier,
+        // Null (omitted) unless there is at least one more drop-off, so a single-destination request is unchanged.
+        ExtraDeliveries = request.ExtraDeliveries is { Count: > 0 } extra
+            ? extra.Select(delivery => new QuartermasterCourierTransferDeliveryWire
+            {
+                Destination = ToCourierWire(delivery.Destination),
+                Items = ToCourierWire(delivery.Items),
+            }).ToList()
+            : null,
+    };
+
+    private static List<QuartermasterCourierItemWire> ToCourierWire(ImmutableArray<QuartermasterCourierItem> items) =>
+        (items.IsDefault ? [] : items).Select(item => new QuartermasterCourierItemWire
         {
             ItemId = item.ItemId,
             ItemName = item.ItemName,
             IsHq = item.IsHq,
             Quantity = item.Quantity,
             RetainerId = item.RetainerId,
-        }).ToList(),
-        ReturnOwner = request.ReturnOwner,
-        ReturnDestinationHome = request.ReturnDestinationHome,
-        ReturnCarrier = request.ReturnCarrier,
-    };
+        }).ToList();
 
     private static QuartermasterCourierCharacterWire ToCourierWire(QuartermasterCourierCharacter character) => new()
     {
@@ -313,7 +330,8 @@ public sealed partial class QuartermasterIpcClient : IQuartermasterCourierClient
                         auto.Exhausted?.Code, auto.Exhausted?.Detail, auto.History?.Count ?? 0)
                     : null)
             : null;
-        status = new QuartermasterCourierStatus(wire.ProviderInstanceId ?? string.Empty, loggedIn, carrier, bridge, roster, run);
+        status = new QuartermasterCourierStatus(wire.ProviderInstanceId ?? string.Empty, loggedIn, carrier, bridge, roster, run,
+            wire.SupportsMultiDropoff == true);
         return true;
     }
 
