@@ -72,9 +72,36 @@ public sealed record CrossRegionStartRequest(
     MarketAcquisitionRequestDocument Document,
     IReadOnlyDictionary<string, uint> PrimaryStockBaselines);
 
+/// <summary>Who hands the funding gil to the courier.</summary>
+public enum CrossRegionFundSource
+{
+    /// <summary>Nothing to transfer: no gil was asked for, or the shopper already carries it.</summary>
+    None,
+    /// <summary>The logged-in primary trades the gil to the carrier, which delivers it.</summary>
+    Primary,
+    /// <summary>The carrier delivers gil it already carries; the primary trades nothing.</summary>
+    Carrier,
+}
+
+/// <summary>
+/// How a run's shopping gil is covered. NeededGil is what the shopper should have to spend above the travel
+/// reserve; the shopper's own last-read carried gil counts toward it and only the rest is transferred.
+/// </summary>
+/// <param name="ShopperGil">The shopper's carried gil as last read on this client; null when never read (no credit).</param>
+/// <param name="ShopperCreditGil">Needed gil the shopper's own gil covers; negative when the transfer also tops up its travel reserve.</param>
+public sealed record CrossRegionFundingPlan(
+    int NeededGil,
+    ulong? ShopperGil,
+    DateTimeOffset? ShopperGilObservedAtUtc,
+    long ShopperCreditGil,
+    int TransferGil,
+    CrossRegionFundSource Source);
+
 public sealed record CrossRegionReadiness(bool Ready, string? Blocker, QuartermasterCourierStatus? Status)
 {
     public QuartermasterCourierRosterEntry? ShopperEntry { get; init; }
+    /// <summary>How the shopping gil is covered; set once readiness got far enough to plan it.</summary>
+    public CrossRegionFundingPlan? Funding { get; init; }
     /// <summary>Machine-readable blocker so the UI can offer an inline fix; null for blockers without one.</summary>
     public string? BlockerCode { get; init; }
 }
@@ -175,6 +202,18 @@ public sealed partial class CrossRegionAcquisitionCoordinator
     private volatile string? pairingShopperError;
     private volatile string? pairingShopperKey;
     private long awaitingPairConfirmationUntilTicks;
+    // Carried gil per character as last read while it was logged in on this client.
+    private static readonly TimeSpan GilObservationInterval = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan GilObservationSaveInterval = TimeSpan.FromSeconds(5);
+    // A reading right after a login can still be the previous character's; it is trusted only after this long.
+    private static readonly TimeSpan GilObservationLoginSettle = TimeSpan.FromSeconds(10);
+    private readonly Dictionary<(ulong LocalContentId, uint HomeWorldId), CrossRegionCarriedGilObservation> gilObservations = new();
+    private bool gilObservationsLoaded;
+    private bool gilObservationsDirty;
+    private DateTimeOffset nextGilObservationUtc;
+    private DateTimeOffset lastGilObservationSaveUtc;
+    private (ulong LocalContentId, uint HomeWorldId)? gilObservedCharacter;
+    private DateTimeOffset gilObservedCharacterSinceUtc;
 
     public CrossRegionAcquisitionCoordinator(
         IQuartermasterCourierClient courier,
@@ -416,21 +455,153 @@ public sealed partial class CrossRegionAcquisitionCoordinator
                 log($"Quartermaster reports a failed courier run ({run.State}) that it cannot clear yet, with no custody units or gil; starting anyway.", null);
         }
         if (fundGil < 0)
-            return new(false, "Transfer gil cannot be negative.", status) { ShopperEntry = entry };
+            return new(false, "Shopping gil cannot be negative.", status) { ShopperEntry = entry };
         // The carrier teleports to the bridge and the primary's bell on the return haul even without a gil transfer.
         if (carrier.CarriedGil < TravelFeeReserveGil)
             return new(false, $"Carrier {carrier.CharacterName} needs at least {TravelFeeReserveGil:N0} gil of its own for teleport fees.", status) { ShopperEntry = entry };
-        if (fundGil > 0)
+        var funding = PlanFunding(shopper, carrier, fundGil);
+        var transfer = funding.TransferGil;
+        if (funding.Source == CrossRegionFundSource.Primary)
         {
             var carried = game.CarriedGil ?? primary.CarriedGil;
-            if (carried < (ulong)fundGil + TravelFeeReserveGil)
-                return new(false, $"{primary.CharacterName} carries {carried:N0} gil; {fundGil:N0} + {TravelFeeReserveGil:N0} travel reserve needed (retainer gil is never used).", status) { ShopperEntry = entry };
-            if ((long)carrier.CarriedGil + fundGil > MaxCarriedGil)
-                return new(false, $"Carrier would exceed the {MaxCarriedGil:N0} gil cap.", status) { ShopperEntry = entry };
+            var afterCredit = funding.ShopperCreditGil > 0
+                ? $" (after the {funding.ShopperCreditGil:N0} {shopper.CharacterName} already carries)"
+                : string.Empty;
+            if (carried < (ulong)transfer + TravelFeeReserveGil)
+                return new(false, $"{primary.CharacterName} carries {carried:N0} gil; {transfer:N0}{afterCredit} + {TravelFeeReserveGil:N0} travel reserve needed (retainer gil is never used).", status)
+                {
+                    ShopperEntry = entry,
+                    Funding = funding,
+                };
+            if ((long)carrier.CarriedGil + transfer > MaxCarriedGil)
+                return new(false, $"Carrier would exceed the {MaxCarriedGil:N0} gil cap.", status) { ShopperEntry = entry, Funding = funding };
         }
+        if (funding.ShopperGil is { } shopperGil && (long)Math.Min(shopperGil, (ulong)MaxCarriedGil) + transfer > MaxCarriedGil)
+            return new(false, $"{shopper.CharacterName} would exceed the {MaxCarriedGil:N0} gil cap.", status) { ShopperEntry = entry, Funding = funding };
         if (game.OtherAutomationActive)
-            return new(false, "Another MarketMafioso automation is running.", status) { ShopperEntry = entry };
-        return new(true, null, status) { ShopperEntry = entry };
+            return new(false, "Another MarketMafioso automation is running.", status) { ShopperEntry = entry, Funding = funding };
+        return new(true, null, status) { ShopperEntry = entry, Funding = funding };
+    }
+
+    /// <summary>
+    /// Splits <paramref name="neededGil"/> between the shopper's own carried gil and a courier transfer, and picks the
+    /// transfer's source: the carrier when it can send gil it holds and keeps its travel reserve doing so, otherwise
+    /// the primary. Unknown shopper gil credits nothing, so the full amount is transferred.
+    /// </summary>
+    private CrossRegionFundingPlan PlanFunding(CrossRegionCharacter shopper, QuartermasterCourierCarrier carrier, int neededGil)
+    {
+        var observed = GilObservationOf(shopper);
+        if (neededGil <= 0)
+            return new(0, observed?.Gil, observed?.ObservedAtUtc, 0, 0, CrossRegionFundSource.None);
+        long transfer = neededGil;
+        if (observed is not null)
+        {
+            var spendable = (long)Math.Min(observed.Gil, (ulong)MaxCarriedGil) - TravelFeeReserveGil;
+            transfer = Math.Clamp(neededGil - spendable, 0, MaxCarriedGil);
+        }
+        var source = transfer == 0 ? CrossRegionFundSource.None
+            : carrier.CanSendOwnStock == true && carrier.CarriedGil >= (ulong)transfer + TravelFeeReserveGil ? CrossRegionFundSource.Carrier
+            : CrossRegionFundSource.Primary;
+        return new(neededGil, observed?.Gil, observed?.ObservedAtUtc, neededGil - transfer, (int)transfer, source);
+    }
+
+    // ---- Carried gil observations -----------------------------------------------------------
+
+    /// <summary>A character's carried gil as last read on this client, or null when it never was.</summary>
+    public CrossRegionCarriedGilObservation? GilObservationOf(CrossRegionCharacter? character)
+    {
+        if (character is null)
+            return null;
+        EnsureGilObservationsLoaded();
+        return gilObservations.GetValueOrDefault((character.LocalContentId, character.HomeWorldId));
+    }
+
+    private void ObserveCarriedGil(DateTimeOffset now)
+    {
+        if (now < nextGilObservationUtc)
+            return;
+        nextGilObservationUtc = now + GilObservationInterval;
+        EnsureGilObservationsLoaded();
+        var me = game.LoggedInCharacter;
+        (ulong LocalContentId, uint HomeWorldId)? key = me is null ? null : (me.LocalContentId, me.HomeWorldId);
+        if (key != gilObservedCharacter)
+        {
+            // Leaving a character writes its last reading at once; the next one is read only after its login settles.
+            FlushGilObservations(now, force: true);
+            gilObservedCharacter = key;
+            gilObservedCharacterSinceUtc = now;
+            return;
+        }
+        if (me is null || key is not { } current || now - gilObservedCharacterSinceUtc < GilObservationLoginSettle ||
+            game.CarriedGil is not { } gil)
+            return;
+        if (!gilObservations.TryGetValue(current, out var observation))
+        {
+            observation = new CrossRegionCarriedGilObservation { LocalContentId = me.LocalContentId, HomeWorldId = me.HomeWorldId };
+            gilObservations[current] = observation;
+        }
+        if (observation.Gil != gil || observation.ObservedAtUtc == default ||
+            !string.Equals(observation.CharacterName, me.CharacterName, StringComparison.Ordinal))
+            gilObservationsDirty = true;
+        observation.CharacterName = me.CharacterName;
+        observation.Gil = gil;
+        observation.ObservedAtUtc = now;
+        FlushGilObservations(now, force: false);
+    }
+
+    private void EnsureGilObservationsLoaded()
+    {
+        if (gilObservationsLoaded)
+            return;
+        gilObservationsLoaded = true;
+        if (store is not ICrossRegionGilObservationStore persisted)
+            return;
+        try
+        {
+            foreach (var observation in persisted.LoadGilObservations())
+                if (observation.LocalContentId != 0 && observation.HomeWorldId != 0)
+                    gilObservations[(observation.LocalContentId, observation.HomeWorldId)] = observation;
+        }
+        catch (Exception ex)
+        {
+            log("Carried gil observations could not be loaded; shoppers' own gil is not credited until read again.", ex);
+        }
+    }
+
+    /// <summary>
+    /// Writes changed readings at most every few seconds; leaving a character (force) always writes, so its last
+    /// reading and last-read time are on disk before another character's login.
+    /// </summary>
+    private void FlushGilObservations(DateTimeOffset now, bool force)
+    {
+        if (!gilObservationsDirty && !(force && gilObservedCharacter is not null))
+            return;
+        if (!force && now - lastGilObservationSaveUtc < GilObservationSaveInterval)
+            return;
+        lastGilObservationSaveUtc = now;
+        gilObservationsDirty = false;
+        if (store is not ICrossRegionGilObservationStore persisted)
+            return;
+        try { persisted.SaveGilObservations(gilObservations.Values.ToList()); }
+        catch (Exception ex) { log("Carried gil observations could not be saved.", ex); }
+    }
+
+    /// <summary>
+    /// A run that counted on the shopper's own gil checks it on arrival: gil spent elsewhere since it was last read
+    /// leaves the budget short, which the route then honors by buying less.
+    /// </summary>
+    private void WarnIfShopperGilShort()
+    {
+        if (session.ShopperGilCredit <= 0 || game.CarriedGil is not { } live)
+            return;
+        var expected = (ulong)Math.Max(0, session.ShopperGilCredit + session.FundGil + TravelFeeReserveGil);
+        if (live >= expected)
+            return;
+        var message = $"ShopperGilBelowCredit: {session.Shopper?.Label} carries {live:N0} gil; the run counted on " +
+                      $"{expected:N0} ({session.ShopperGilCredit:N0} of its own + {session.FundGil:N0} transferred + " +
+                      $"{TravelFeeReserveGil:N0} reserve). Shopping spends what it carries and may leave targets unmet.";
+        log(message, null);
+        session.LastMessage = message;
     }
 
     // ---- Commands ---------------------------------------------------------------------------
@@ -447,6 +618,13 @@ public sealed partial class CrossRegionAcquisitionCoordinator
         if (primary is null)
             return CrossRegionActionResult.Fail("Log in to the primary character first.");
 
+        var funding = readiness.Funding ?? new CrossRegionFundingPlan(request.FundGil, null, null, 0, request.FundGil,
+            request.FundGil > 0 ? CrossRegionFundSource.Primary : CrossRegionFundSource.None);
+        var fundCarrier = funding.Source == CrossRegionFundSource.Carrier && readiness.Status?.Carrier is { } carrierStatus
+            ? new CrossRegionCharacter(carrierStatus.LocalContentId, carrierStatus.HomeWorldId, carrierStatus.CharacterName ?? string.Empty,
+                carrierStatus.HomeWorldName ?? string.Empty)
+            : null;
+
         var now = utcNow();
         var id = Guid.NewGuid();
         session = new CrossRegionAcquisitionSession
@@ -455,7 +633,9 @@ public sealed partial class CrossRegionAcquisitionCoordinator
             Primary = primary,
             Shopper = request.Shopper,
             TargetRegion = request.TargetRegion,
-            FundGil = request.FundGil,
+            FundGil = funding.TransferGil,
+            FundCarrier = fundCarrier,
+            ShopperGilCredit = funding.ShopperCreditGil,
             PrimaryStockBaselines = new Dictionary<string, uint>(request.PrimaryStockBaselines, StringComparer.Ordinal),
             // Detached copy: the Workbench keeps editing (and rescoping) its own document.
             RequestDocumentSnapshot = request.Document with
@@ -476,17 +656,26 @@ public sealed partial class CrossRegionAcquisitionCoordinator
         ResetTransientState();
         if (pendingCourierRelease is null)
             SetReleaseNote(null, attention: false);
-        if (request.FundGil > 0)
+        if (funding.ShopperCreditGil != 0 || fundCarrier is not null)
+            log($"CrossRegionFundingPlanned: {request.FundGil:N0} gil needed; {request.Shopper.Label} last read with " +
+                $"{funding.ShopperGil?.ToString("N0") ?? "unknown"} gil (credit {funding.ShopperCreditGil:N0}); transfer " +
+                $"{funding.TransferGil:N0} from {(fundCarrier is not null ? $"carrier {fundCarrier.Label}'s own gil" : primary.Label)}.", null);
+        if (session.FundGil > 0)
         {
             // I1: the deterministic request id is durable before anything is submitted.
             session.FundRequestId = CrossRegionAcquisitionSession.FundRequestIdFor(id);
-            SetPhase(CrossRegionAcquisitionPhase.FundingShopper, $"Funding {request.Shopper.Label} with {request.FundGil:N0} gil via courier.");
+            var from = fundCarrier is not null ? $" from {fundCarrier.CharacterName}'s own gil" : string.Empty;
+            SetPhase(CrossRegionAcquisitionPhase.FundingShopper, $"Funding {request.Shopper.Label} with {session.FundGil:N0} gil{from} via courier.");
             SubmitCourier(CourierLeg.Fund);
         }
-        else if (request.Shopper.Matches(primary))
-            SetPhase(CrossRegionAcquisitionPhase.PreparingShopRoute, "Preparing the shop route.");
         else
-            SetPhase(CrossRegionAcquisitionPhase.SwitchingToShopper, $"No gil transfer; switching to {request.Shopper.Label}.");
+        {
+            var why = request.FundGil > 0 ? $"{request.Shopper.CharacterName} already carries the gil" : "No gil transfer";
+            if (request.Shopper.Matches(primary))
+                SetPhase(CrossRegionAcquisitionPhase.PreparingShopRoute, $"{why}; preparing the shop route.");
+            else
+                SetPhase(CrossRegionAcquisitionPhase.SwitchingToShopper, $"{why}; switching to {request.Shopper.Label}.");
+        }
         return CrossRegionActionResult.Ok(session.LastMessage);
     }
 
@@ -654,6 +843,8 @@ public sealed partial class CrossRegionAcquisitionCoordinator
 
     public void Tick()
     {
+        try { ObserveCarriedGil(utcNow()); }
+        catch (Exception ex) { log("Recording the logged-in character's carried gil failed.", ex); }
         try { TickForwardWatches(); }
         catch (Exception ex) { log("Following open stow forwards failed.", ex); }
         try { TickCourierRelease(); }
@@ -1131,6 +1322,7 @@ public sealed partial class CrossRegionAcquisitionCoordinator
             shopperReadyWaitStartedUtc = null;
             if (session.ShopperStartingStock is null)
             {
+                WarnIfShopperGilShort();
                 session.ShopperStartingStock = new Dictionary<string, uint>(shopping.CaptureShopperStartingStock(session), StringComparer.Ordinal);
                 Save();
             }
@@ -1368,7 +1560,8 @@ public sealed partial class CrossRegionAcquisitionCoordinator
         }
         var request = leg switch
         {
-            CourierLeg.Fund => new QuartermasterCourierTransferRequest(requestId, session.Primary.ToCourier(), session.Shopper.ToCourier(),
+            // A carrier-funded leg delivers gil the carrier already carries; the primary trades nothing.
+            CourierLeg.Fund => new QuartermasterCourierTransferRequest(requestId, (session.FundCarrier ?? session.Primary).ToCourier(), session.Shopper.ToCourier(),
                 session.FundGil, [], ReturnOwner: false, ReturnDestinationHome: true, ReturnCarrier: true),
             CourierLeg.Haul => new QuartermasterCourierTransferRequest(requestId, session.Shopper.ToCourier(), DestinationOf(leg).ToCourier(), 0,
                 session.HaulDirect is { } haulDirect ? ToCourierItems(haulDirect) : ToCourierItems(session.HaulManifest),
