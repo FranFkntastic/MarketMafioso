@@ -21,10 +21,10 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
     private static readonly TimeSpan DataCenterTravelArrivalOperationTimeout = TimeSpan.FromMinutes(6);
     private static readonly TimeSpan MarketBoardPurchaseConfirmationWatchdog = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan MarketBoardPurchaseInitialMonitorDelay = TimeSpan.FromMilliseconds(250);
-    private static readonly TimeSpan MarketBoardPurchaseOutcomeWatchdog = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan MarketBoardPurchaseOutcomeWatchdog = TimeSpan.FromSeconds(10);
     // Slack after the outcome watchdog: a late packet still confirms, and wallet/bag state settles the rest.
-    private static readonly TimeSpan PurchaseSettleWindow = TimeSpan.FromSeconds(60);
-    private static readonly TimeSpan PurchaseSettleMinimumObservation = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan PurchaseSettleWindow = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan PurchaseSettleMinimumObservation = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan UniversalisFreshnessVerificationDelay = TimeSpan.FromSeconds(10);
     private readonly MarketAcquisitionRouteRunner runner;
     private readonly IMarketAcquisitionRouteContext context;
@@ -1987,7 +1987,10 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
                 {
                     runner.RecordListingReadPending(currentWorld, freshRead);
                     state.AcquisitionStatus = $"Waiting for fresh market listings. {freshRead.Message}";
-                    state.NextRouteMonitorUtc = clock.UtcNow.Add(RouteMonitorInterval);
+                    // Post-failure re-browse is an item-search sub-step; poll it at the local-step cadence.
+                    state.NextRouteMonitorUtc = clock.UtcNow.Add(freshRead.Status == "PurchaseRecoveryRefreshPending"
+                        ? ActiveStepInterval
+                        : RouteMonitorInterval);
                     return;
                 }
 
