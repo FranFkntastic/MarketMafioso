@@ -202,6 +202,17 @@ public sealed class MarketBoardItemSearchDriver
             };
         }
 
+        if (selectionStatus == "RequestPacing")
+        {
+            details.TryGetValue("requestSpacingRemainingMs", out var remainingMs);
+            return new MarketBoardItemSearchResult
+            {
+                Status = "SearchSent",
+                Message = $"Spacing the {searchText} ({itemId}) market-board request {remainingMs}ms after the previous one to stay under the server cooldown.",
+                Details = details,
+            };
+        }
+
         if (submittedSearchOwner == owner && submittedSearchItemId == itemId)
         {
             details["searchSubmissionLatched"] = true.ToString();
@@ -695,6 +706,16 @@ public sealed class MarketBoardItemSearchDriver
                     addon->ResultsList->IsItemClickEnabled))
             {
                 details["itemResultSelectStatus"] = "ResultInteractionDisabled";
+                return false;
+            }
+
+            // Nothing is armed yet, so waiting out the server cooldown here sends nothing and keeps correlation intact.
+            var spacingRemaining = browseRuntime.RequestSpacingRemaining;
+            if (spacingRemaining > TimeSpan.Zero)
+            {
+                details["itemResultSelectStatus"] = "RequestPacing";
+                details["requestSpacingRemainingMs"] =
+                    Math.Ceiling(spacingRemaining.TotalMilliseconds).ToString(CultureInfo.InvariantCulture);
                 return false;
             }
 

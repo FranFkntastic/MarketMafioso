@@ -17,6 +17,10 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
     // navigation), listing-scroll continuations and purchase pacing keep RouteMonitorInterval or their own delays.
     private static readonly TimeSpan ActiveStepInterval = TimeSpan.FromMilliseconds(100);
     private static readonly TimeSpan TravelPreparationOperationTimeout = TimeSpan.FromSeconds(30);
+    // A transient server rejection (e.g. 0x70000003 from browsing inside the server cooldown) is retried a bounded
+    // number of times per item and stop. The 0x70000002 lockout is a different failure code and never retried.
+    private static readonly TimeSpan ServerRejectionRetryBackoff = TimeSpan.FromSeconds(2);
+    private const int MaximumServerRejectionRetries = 3;
     private static readonly TimeSpan SameDataCenterWorldTravelArrivalOperationTimeout = TimeSpan.FromMinutes(3);
     private static readonly TimeSpan DataCenterTravelArrivalOperationTimeout = TimeSpan.FromMinutes(6);
     private static readonly TimeSpan MarketBoardPurchaseConfirmationWatchdog = TimeSpan.FromSeconds(15);
@@ -85,6 +89,8 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
     private bool activeSearchAllowsPriceCutoff = true;
     private bool ownsLocalApproachNavigation;
     private string? retainedRecoveryBrowseOperationId;
+    private string? serverRejectionRetryKey;
+    private int serverRejectionRetryCount;
     private string? lastFeedbackState;
     private bool userPaused;
     private readonly Dictionary<string, string> inventoryFullLines = new(StringComparer.Ordinal);
@@ -1590,6 +1596,9 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
                     return;
                 }
 
+                if (TryScheduleServerRejectionRetry(stop, activeLine, currentWorld, searchResult))
+                    return;
+
                 UpdateStatus(FailRoute(operationResult.Message));
                 return;
             }
@@ -1600,6 +1609,49 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
         state.ProbeRunning = true;
         ProbeLiveMarketBoard();
     }
+
+    private bool TryScheduleServerRejectionRetry(
+        MarketAcquisitionGuidedRouteStop stop,
+        MarketAcquisitionRequestView activeLine,
+        string currentWorld,
+        MarketBoardItemSearchResult searchResult)
+    {
+        if (!IsTransientServerRejection(searchResult) || marketBoard.BrowseSnapshot.SessionRelogRequired)
+            return false;
+
+        var retryKey = $"{state.ProgressNonce}:{stop.WorldName}:{stop.CompletedItemSubtaskCount}:{activeLine.ItemId}";
+        if (!string.Equals(serverRejectionRetryKey, retryKey, StringComparison.Ordinal))
+        {
+            serverRejectionRetryKey = retryKey;
+            serverRejectionRetryCount = 0;
+        }
+
+        searchResult.Details.TryGetValue("headerStatus", out var headerStatus);
+        if (serverRejectionRetryCount >= MaximumServerRejectionRetries)
+        {
+            warn($"[MarketMafioso] Market board kept rejecting {FormatItem(activeLine)} on {currentWorld} " +
+                 $"(status {headerStatus ?? "unknown"}) after {MaximumServerRejectionRetries} spaced retries; stopping the route.");
+            return false;
+        }
+
+        serverRejectionRetryCount++;
+        var message =
+            $"Market board rejected the browse for {FormatItem(activeLine)} on {currentWorld} (status {headerStatus ?? "unknown"}); " +
+            $"retry {serverRejectionRetryCount}/{MaximumServerRejectionRetries} in {ServerRejectionRetryBackoff.TotalSeconds:N1}s.";
+        warn($"[MarketMafioso] {message}");
+        // Force a fresh browse: the rejected terminal operation must not be reused as the item's result.
+        if (searchResult.BrowseEvidence is { OperationId: { Length: > 0 } rejectedOperationId })
+            retainedRecoveryBrowseOperationId = rejectedOperationId;
+        runner.ClearSearchSubmission(message);
+        state.AcquisitionStatus = message;
+        state.NextRouteMonitorUtc = clock.UtcNow.Add(ServerRejectionRetryBackoff);
+        return true;
+    }
+
+    internal static bool IsTransientServerRejection(MarketBoardItemSearchResult searchResult) =>
+        string.Equals(searchResult.Status, "ServerStatusRejected", StringComparison.Ordinal) &&
+        !(searchResult.Details.TryGetValue("headerStatus", out var headerStatus) &&
+          string.Equals(headerStatus, "0x70000002", StringComparison.OrdinalIgnoreCase));
 
     private bool TryObserveConclusiveListingPrefix(
         MarketAcquisitionRouteOperationSnapshot operation,
@@ -1686,7 +1738,8 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
         var disposition = ClassifyItemSearchResult(searchResult);
         var message = disposition == MarketAcquisitionRouteOperationDisposition.Failed &&
                       !string.Equals(searchResult.Status, "SearchSubmitFailed", StringComparison.OrdinalIgnoreCase) &&
-                      !ShouldPauseForExpiredMarketSession(searchResult)
+                      !ShouldPauseForExpiredMarketSession(searchResult) &&
+                      !IsTransientServerRejection(searchResult)
             ? $"Market board item search returned unsupported terminal status {searchResult.Status}. {searchResult.Message}"
             : searchResult.Message;
         var result = operationExecutor.Observe(

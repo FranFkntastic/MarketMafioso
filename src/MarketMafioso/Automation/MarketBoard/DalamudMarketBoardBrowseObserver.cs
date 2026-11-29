@@ -120,6 +120,8 @@ internal sealed unsafe class DalamudMarketBoardBrowseObserver : IHeadlessMarketB
     public string AvailabilityMessage { get; private set; } = "Market-board browse observer has not initialized.";
     public MarketBoardBrowseSnapshot Snapshot => gate.Snapshot;
     public MarketBoardLockoutStatus Lockout => gate.Lockout;
+    public TimeSpan RequestSpacingRemaining =>
+        gate.GetRequestSpacingRemaining(MarketBoardBrowseTimeoutPolicy.MinimumRequestSpacing);
 
     public bool TryBegin(
         MarketBoardBrowseOwner owner,
