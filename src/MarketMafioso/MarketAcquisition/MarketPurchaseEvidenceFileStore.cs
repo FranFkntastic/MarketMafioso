@@ -430,10 +430,10 @@ public sealed class MarketPurchaseEvidenceFileStore : IMarketPurchaseEvidenceSta
         if (!evidence.Position.IsAfter(intent.PacketFloor))
             throw new InvalidDataException("Terminal packet evidence does not follow the intent floor.");
         // A confirming packet may arrive after the deadline; it is still attributable because no later intent can arm
-        // until this one resolves.
+        // until this one resolves. Ordering is proven by the monotonic packet position above, never by wall-clock
+        // timestamps, which an NTP step can move backwards.
         if (state is ConfirmedMarketPurchase &&
-            (evidence.ObservedAtUtc < intent.ArmedAtUtc ||
-             evidence.ItemId != intent.ItemId || evidence.IsHighQuality != intent.IsHighQuality ||
+            (evidence.ItemId != intent.ItemId || evidence.IsHighQuality != intent.IsHighQuality ||
              evidence.Quantity != intent.Quantity))
             throw new InvalidDataException("Confirmed packet evidence does not match its purchase intent.");
     }

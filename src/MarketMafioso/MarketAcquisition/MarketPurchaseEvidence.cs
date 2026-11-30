@@ -627,14 +627,17 @@ public sealed class MarketPurchaseEvidenceCoordinator
         };
     }
 
-    // A packet before the arm time or before confirmation submission conflicts. Otherwise a packet matching the exact
-    // item, quality and quantity confirms, including a late one; anything else conflicts.
+    // Callers only classify packets whose monotonic position is after the intent's packet floor, which already proves
+    // the packet followed arming. Wall-clock timestamps are deliberately not compared: an NTP step can move UtcNow
+    // backwards between arming and the packet, which once turned an exact matching purchase into a false conflict.
+    // A packet before confirmation submission conflicts. Otherwise a packet matching the exact item, quality and
+    // quantity confirms, including a late one; anything else conflicts.
     private static MarketPurchaseEvidenceState Classify(
         MarketPurchaseIntent intent,
         bool confirmationSubmitted,
         MarketPurchasePacketObservation observation)
     {
-        if (observation.ObservedAtUtc < intent.ArmedAtUtc || !confirmationSubmitted)
+        if (!confirmationSubmitted)
             return new ConflictingMarketPurchasePacket(intent, observation);
         var matches = observation.ItemId == intent.ItemId &&
                       observation.IsHighQuality == intent.IsHighQuality &&
