@@ -20,14 +20,20 @@ namespace MarketMafioso.MarketDiagnostics;
 /// </summary>
 /// <remarks>
 /// The window opens before the server's answer arrives, so at first the arrays still hold the
-/// previously viewed retainer's rows. Rows are only taken once they differ from what was showing
-/// when the window opened. A window that closes without fresh, readable rows is reported at
-/// Warning with the reason.
+/// previously viewed retainer's rows. Rows are only taken once the raw number rows differ from what
+/// was showing when the window opened. Only a declared row count of zero closes silently ("no
+/// sales") or an exact repeat of this retainer's last capture ("unchanged"); every other window
+/// that closes without a capture is reported at Warning with the reason and a raw dump of the
+/// arrays around the expected layout.
 /// </remarks>
 internal sealed class RetainerHistoryObserver : IDisposable
 {
     private const string AddonName = "RetainerHistory";
     private static readonly TimeSpan CaptureInterval = TimeSpan.FromMilliseconds(100);
+
+    // Numbers can land a moment before the text; wait this long for buyer/quantity text before
+    // capturing from the numbers alone. Closing the window captures immediately regardless.
+    private static readonly TimeSpan TextGrace = TimeSpan.FromMilliseconds(300);
     private readonly Configuration configuration;
     private readonly IAddonLifecycle addonLifecycle;
     private readonly IGameGui gameGui;
@@ -88,7 +94,7 @@ internal sealed class RetainerHistoryObserver : IDisposable
             var now = DateTimeOffset.UtcNow;
             var stale = Read(now);
             var (retainerId, retainerName) = ReadActiveRetainer();
-            visit = new Visit(now, Fingerprint(stale), retainerId, retainerName);
+            visit = new Visit(now, stale?.Fingerprint ?? string.Empty, retainerId, retainerName) { Last = stale };
             nextCaptureAtUtc = now;
         }
         catch (Exception exception)
@@ -122,28 +128,35 @@ internal sealed class RetainerHistoryObserver : IDisposable
         var who = closing.RetainerId is { } id
             ? $"retainer {closing.RetainerName ?? "(unnamed)"} ({id})"
             : "an unidentified retainer";
-        var openFor = (DateTimeOffset.UtcNow - closing.OpenedAtUtc).TotalSeconds;
-        if (closing.Problem is null && closing.StaleFingerprint.Length == 0)
+        var last = closing.Last;
+        if (last?.Parsed.DeclaredCount == 0)
         {
-            // The window opened empty and stayed empty: a retainer with no sales.
+            // The game declared zero rows: a retainer with no sales, nothing to capture.
             log.Debug("[MarketMafioso] Retainer Sale History for {Retainer} showed no sales.", who);
             return;
         }
 
-        if (closing.RetainerId is { } same &&
+        if (last is not null &&
+            last.Fingerprint == closing.StaleFingerprint &&
+            closing.RetainerId is { } same &&
             lastCaptured is { } previous &&
             previous.RetainerId == same &&
-            previous.Fingerprint == closing.StaleFingerprint)
+            previous.Fingerprint == last.Fingerprint)
         {
             log.Debug("[MarketMafioso] Retainer Sale History for {Retainer} was unchanged since its last capture.", who);
             return;
         }
 
+        var reason = closing.Problem ??
+            (last is not null && last.Fingerprint == closing.StaleFingerprint
+                ? "the number rows never changed from what was showing when it opened (the server's answer had not arrived, or it repeated another retainer's rows)"
+                : "no readable sale rows");
         log.Warning(
-            "[MarketMafioso] RetainerHistoryCaptureFailed: {Retainer} Sale History closed after {Seconds:0.0}s without capturing it: {Reason}.",
+            "[MarketMafioso] RetainerHistoryCaptureFailed: {Retainer} Sale History closed after {Seconds:0.0}s without capturing it: {Reason}. Arrays: {Dump}",
             who,
-            openFor,
-            closing.Problem ?? "the window never showed fresh rows (it still held what was showing when it opened, so the server's answer had not arrived)");
+            (DateTimeOffset.UtcNow - closing.OpenedAtUtc).TotalSeconds,
+            reason,
+            last?.Describe() ?? "(never read)");
     }
 
     private void TryCapture(DateTimeOffset now, Visit? closing = null)
@@ -158,20 +171,39 @@ internal sealed class RetainerHistoryObserver : IDisposable
             if (closing is null && !IsAddonReady())
                 return;
 
-            var parsed = Read(now);
-            var fingerprint = Fingerprint(parsed);
-            if (fingerprint == current.StaleFingerprint)
+            var snapshot = Read(now);
+            if (snapshot is null)
+            {
+                current.Problem = "the UI stage or the ItemSearch number array is unavailable";
+                return;
+            }
+
+            current.Last = snapshot;
+            if (snapshot.Fingerprint == current.StaleFingerprint)
             {
                 current.Problem = null;
                 return;
             }
 
-            if (parsed.Problem is not null)
+            var parsed = snapshot.Parsed;
+            if (parsed.DeclaredCount == 0)
             {
-                current.Problem = $"{parsed.Problem} (layout {parsed.Layout}, declared rows {parsed.DeclaredCount?.ToString(CultureInfo.InvariantCulture) ?? "unknown"})";
-                // A partial scan still yields rows worth keeping; an empty one waits for the next update.
-                if (parsed.Sales.Count == 0)
-                    return;
+                current.Problem = null;
+                return;
+            }
+
+            if (parsed.Sales.Count == 0)
+            {
+                current.Problem = $"{parsed.Problem ?? "no sale rows"} (layout {parsed.Layout}, declared rows {Declared(parsed)})";
+                return;
+            }
+
+            current.FreshSinceUtc ??= now;
+            if (closing is null &&
+                parsed.Sales.All(sale => sale.BuyerName is null) &&
+                now - current.FreshSinceUtc < TextGrace)
+            {
+                return;
             }
 
             var (retainerId, retainerName) = ReadActiveRetainer();
@@ -196,24 +228,31 @@ internal sealed class RetainerHistoryObserver : IDisposable
                 fresh++;
             }
             current.Captured = true;
-            lastCaptured = (retainerId.Value, fingerprint);
+            lastCaptured = (retainerId.Value, snapshot.Fingerprint);
             if (parsed.Problem is null)
             {
                 log.Information(
-                    "[MarketMafioso] Captured {Count} Sale History rows ({Fresh} new) for retainer {Retainer} ({RetainerId}).",
+                    "[MarketMafioso] Captured {Count} Sale History rows ({Fresh} new) for retainer {Retainer} ({RetainerId}); layout {Layout}, {Sources}.",
                     parsed.Sales.Count,
                     fresh,
                     retainerName ?? "(unnamed)",
-                    retainerId.Value);
+                    retainerId.Value,
+                    parsed.Layout,
+                    parsed.Sources);
             }
             else
             {
                 log.Warning(
-                    "[MarketMafioso] Captured {Count} Sale History rows for retainer {Retainer} ({RetainerId}) by scanning: {Problem}.",
+                    "[MarketMafioso] RetainerHistoryCapturePartial: captured {Count} of {Declared} Sale History rows ({Fresh} new) for retainer {Retainer} ({RetainerId}): {Problem}. Layout {Layout}, {Sources}. Arrays: {Dump}",
                     parsed.Sales.Count,
+                    Declared(parsed),
+                    fresh,
                     retainerName ?? "(unnamed)",
                     retainerId.Value,
-                    current.Problem ?? parsed.Problem ?? string.Empty);
+                    parsed.Problem,
+                    parsed.Layout,
+                    parsed.Sources,
+                    snapshot.Describe());
             }
         }
         catch (Exception exception)
@@ -223,33 +262,43 @@ internal sealed class RetainerHistoryObserver : IDisposable
         }
     }
 
+    private static string Declared(RetainerHistoryParseResult parsed) =>
+        parsed.DeclaredCount?.ToString(CultureInfo.InvariantCulture) ?? "unknown";
+
     private unsafe bool IsAddonReady()
     {
         var addon = gameGui.GetAddonByName<AtkUnitBase>(AddonName, 1);
         return addon != null && addon->IsReady && addon->IsVisible;
     }
 
-    private unsafe RetainerHistoryParseResult Read(DateTimeOffset observedAtUtc)
+    private unsafe Snapshot? Read(DateTimeOffset observedAtUtc)
     {
         var stage = AtkStage.Instance();
         if (stage == null)
-            return new([], null, "None", "the UI stage is unavailable");
+            return null;
         var numberArray = stage->GetNumberArrayData(NumberArrayType.ItemSearch);
-        var stringArray = stage->GetStringArrayData(StringArrayType.ItemSearch);
-        if (numberArray == null || stringArray == null)
-            return new([], null, "None", "the ItemSearch arrays are unavailable");
+        if (numberArray == null)
+            return null;
 
         var numbers = numberArray->Span.ToArray();
-        var strings = stringArray->Span
-            .ToArray()
-            .Select(value => value.ToString())
-            .ToArray();
+        var strings = new List<RetainerHistoryStringArray>(2);
+        foreach (var (name, type) in new[] { ("ItemSearch", StringArrayType.ItemSearch), ("ItemDetail", StringArrayType.ItemDetail) })
+        {
+            var array = stage->GetStringArrayData(type);
+            if (array == null)
+                continue;
+            strings.Add(new RetainerHistoryStringArray(
+                name,
+                array->Span.ToArray().Select(value => value.ToString()).ToArray()));
+        }
+
         var items = dataManager.GetExcelSheet<Item>();
-        return RetainerHistoryParser.Parse(
+        var parsed = RetainerHistoryParser.Parse(
             numbers,
             strings,
             itemId => items.GetRowOrDefault(itemId)?.Name.ToString(),
             observedAtUtc);
+        return new Snapshot(numbers, strings, parsed, Fingerprint(numbers, parsed));
     }
 
     private static unsafe (ulong? Id, string? Name) ReadActiveRetainer()
@@ -261,22 +310,34 @@ internal sealed class RetainerHistoryObserver : IDisposable
             : (active->RetainerId, active->NameString);
     }
 
-    private static string Fingerprint(RetainerHistoryParseResult parsed) =>
-        string.Join(
-            ';',
-            parsed.Sales.Select(sale => string.Create(
-                CultureInfo.InvariantCulture,
-                $"{sale.SoldAtUtc.ToUnixTimeSeconds()}|{sale.ItemId}|{sale.IsHq}|{sale.Quantity}|{sale.UnitPrice}|{sale.BuyerName}")));
+    /// <summary>
+    /// Identifies what the window is showing from the raw number rows (count plus every row slot
+    /// at the expected layout) and the numeric part of whatever rows parsed, so rows that changed
+    /// are never mistaken for stale ones even when they do not parse. Text is left out: it can
+    /// arrive after the numbers, and the same rows must fingerprint the same either way.
+    /// </summary>
+    private static string Fingerprint(int[] numbers, RetainerHistoryParseResult parsed)
+    {
+        var builder = new StringBuilder();
+        var end = Math.Min(numbers.Length, RetainerHistoryParser.NumberBase + 7 * 20);
+        for (var i = RetainerHistoryParser.CountIndex; i < end; i++)
+            builder.Append(numbers[i]).Append(',');
+        builder.Append('|');
+        foreach (var sale in parsed.Sales)
+            builder.Append(CultureInfo.InvariantCulture, $"{sale.SoldAtUtc.ToUnixTimeSeconds()}:{sale.ItemId}:{sale.IsHq}:{sale.UnitPrice};");
+        return builder.ToString();
+    }
 
     private RetainerSaleEvidenceCreateRequest CreateEvidence(
         ParsedRetainerHistorySale sale,
         ulong retainerId,
         string? retainerName)
     {
+        // Buyer and quantity are left out of the identity: they come from text that may or may not
+        // have arrived on a given visit, and one sale must keep one id across visits.
         var identity = string.Create(
             CultureInfo.InvariantCulture,
-            $"{retainerId}|{sale.SoldAtUtc:O}|{sale.ItemId}|{sale.IsHq}|{sale.Quantity}|" +
-            $"{sale.UnitPrice}|{sale.BuyerName}");
+            $"{retainerId}|{sale.SoldAtUtc:O}|{sale.ItemId}|{sale.IsHq}|{sale.UnitPrice}");
         return new RetainerSaleEvidenceCreateRequest
         {
             Source = "RetainerHistory",
@@ -316,6 +377,15 @@ internal sealed class RetainerHistoryObserver : IDisposable
         addonLifecycle.UnregisterListener(AddonEvent.PostSetup, AddonName, OnOpened);
     }
 
+    private sealed record Snapshot(
+        int[] Numbers,
+        IReadOnlyList<RetainerHistoryStringArray> Strings,
+        RetainerHistoryParseResult Parsed,
+        string Fingerprint)
+    {
+        public string Describe() => RetainerHistoryParser.Describe(Numbers, Strings);
+    }
+
     private sealed class Visit(DateTimeOffset openedAtUtc, string staleFingerprint, ulong? retainerId, string? retainerName)
     {
         public DateTimeOffset OpenedAtUtc { get; } = openedAtUtc;
@@ -324,5 +394,7 @@ internal sealed class RetainerHistoryObserver : IDisposable
         public string? RetainerName { get; } = retainerName;
         public bool Captured { get; set; }
         public string? Problem { get; set; }
+        public DateTimeOffset? FreshSinceUtc { get; set; }
+        public Snapshot? Last { get; set; }
     }
 }
