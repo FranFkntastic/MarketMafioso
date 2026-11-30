@@ -2385,8 +2385,7 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
             case TimedOutIndeterminateMarketPurchase timedOut:
                 return SettleTimedOutPurchase(timedOut, nowUtc);
             case ConflictingMarketPurchasePacket conflicting:
-                return StopForTerminalPurchaseEvidence(
-                    $"A conflicting purchase packet followed intent {conflicting.Intent.IntentId}; reconcile outcome before any retry.");
+                return SettleConflictingPurchase(conflicting, nowUtc);
             default:
                 return StopForTerminalPurchaseEvidence(
                     "Durable purchase intent disappeared before terminal server evidence was applied.");
@@ -2448,9 +2447,71 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
             $"{verdict.Detail}. Reconcile outcome before any retry.");
     }
 
+    /// <summary>
+    /// A packet that followed the intent but did not match it exactly is not proof either way, so the purchase settles
+    /// from wallet and bag state under the same rules as a timeout: an exact purchase settles at once, an exact no-op
+    /// only after <see cref="PurchaseSettleMinimumObservation"/> of watching, and anything else halts for manual
+    /// reconciliation. Nothing is ever retried here.
+    /// </summary>
+    private MarketAcquisitionRouteEngineTickResult SettleConflictingPurchase(
+        ConflictingMarketPurchasePacket conflicting,
+        DateTimeOffset nowUtc)
+    {
+        var intent = conflicting.Intent;
+        var packet = conflicting.Evidence;
+        var packetDescription =
+            $"packet item {packet.ItemId}{(packet.IsHighQuality ? " HQ" : string.Empty)} x{packet.Quantity} at position " +
+            $"{packet.Position.Epoch}/{packet.Position.Sequence}, expected item {intent.ItemId}" +
+            $"{(intent.IsHighQuality ? " HQ" : string.Empty)} x{intent.Quantity}";
+        if (intent.SettleBaseline is null)
+        {
+            return StopForTerminalPurchaseEvidence(
+                $"A conflicting purchase packet followed intent {intent.IntentId} ({packetDescription}) and no wallet/bag " +
+                "baseline was captured to settle it; reconcile outcome before any retry.");
+        }
+
+        if (!string.Equals(settlingPurchaseIntentId, intent.IntentId, StringComparison.Ordinal))
+        {
+            settlingPurchaseIntentId = intent.IntentId;
+            settlingStartedUtc = nowUtc;
+        }
+
+        // "Unchanged" is only conclusive after watching for a while: the server may still be applying the purchase.
+        var settleUntil = settlingStartedUtc.Add(PurchaseSettleMinimumObservation);
+        if (settlingStartedUtc == nowUtc)
+        {
+            warn($"[MarketMafioso] Purchase intent {intent.IntentId} for listing {intent.ListingId} received a conflicting " +
+                 $"server packet ({packetDescription}); settling from wallet and bag state, watching until " +
+                 $"{settleUntil:HH:mm:ss}Z before accepting an unchanged reading.");
+        }
+
+        var verdict = MarketPurchaseSettleDecision.Decide(intent, purchase.ReadSettleState(intent.ItemId, intent.IsHighQuality));
+        if (verdict.Outcome == MarketPurchaseSettleOutcome.Purchased ||
+            verdict.Outcome == MarketPurchaseSettleOutcome.NotPurchased && nowUtc >= settleUntil)
+        {
+            return ResolveSettledPurchase(
+                intent,
+                verdict,
+                $"Settled from game state after a conflicting server packet ({packetDescription})");
+        }
+
+        if (nowUtc < settleUntil)
+        {
+            purchaseAutomation.ScheduleNextMonitor(nowUtc, MarketAcquisitionRoutePacing.PurchaseEvidencePollInterval);
+            state.AcquisitionStatus = "Purchase: conflicting server packet; checking wallet and bag before deciding.";
+            return MarketAcquisitionRouteEngineTickResult.Worked(state.AcquisitionStatus, purchaseAutomation.NextMonitorUtc);
+        }
+
+        settlingPurchaseIntentId = null;
+        return StopForTerminalPurchaseEvidence(
+            $"A conflicting purchase packet followed intent {intent.IntentId} ({packetDescription}) and game state could " +
+            $"not settle it: {verdict.Detail}. Reconcile outcome before any retry.");
+    }
+
     private MarketAcquisitionRouteEngineTickResult ResolveSettledPurchase(
         MarketPurchaseIntent intent,
-        MarketPurchaseSettleVerdict verdict)
+        MarketPurchaseSettleVerdict verdict,
+        string settledBecause = "Settled from game state after the server packet timed out")
     {
         settlingPurchaseIntentId = null;
         var purchased = verdict.Outcome == MarketPurchaseSettleOutcome.Purchased;
@@ -2458,7 +2519,7 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
         // Same accounting and recovery as the manual purchased / not purchased reconcile.
         var resolved = ReconcileTerminalPurchaseEvidence(
             purchased,
-            $"Settled from game state after the server packet timed out: {verdict.Detail}.");
+            $"{settledBecause}: {verdict.Detail}.");
         if (!resolved.IsResolved)
         {
             return StopForTerminalPurchaseEvidence(
