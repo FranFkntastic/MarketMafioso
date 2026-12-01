@@ -4,9 +4,9 @@
     "net10.0": {
       "Franthropy.Filtering": {
         "type": "Direct",
-        "requested": "[0.1.0-commit.2077bbf09fd2431cac613f0331feaf69ce599ea0, 0.1.0-commit.2077bbf09fd2431cac613f0331feaf69ce599ea0]",
-        "resolved": "0.1.0-commit.2077bbf09fd2431cac613f0331feaf69ce599ea0",
-        "contentHash": "imoUAH4/JkY3zauaBJzG1ORvwECF+DbNlIQo0Hlcjb2gCnOIgYfhQh5VLWqai+DKrxZif0+jXzyIkk1OvRIxjg=="
+        "requested": "[0.1.0-commit.7ce4eb3fc133e425ea7b6abdfbd17e4d9773ae25, 0.1.0-commit.7ce4eb3fc133e425ea7b6abdfbd17e4d9773ae25]",
+        "resolved": "0.1.0-commit.7ce4eb3fc133e425ea7b6abdfbd17e4d9773ae25",
+        "contentHash": "UjMTt8BLgvA16WWDU/wjS/GsZZp2UvHALHIqmvGZC7C6pzutFCbs3FkEmJivxVmnZ7UC09Qak+aOHSjNizborQ=="
       }
     }
   }
