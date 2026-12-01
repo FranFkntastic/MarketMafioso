@@ -4,21 +4,21 @@
     "net10.0": {
       "Franthropy.FFXIV": {
         "type": "Direct",
-        "requested": "[0.1.0-commit.42db49c5d33228e16f62a9ea012fb09e2af9c5e0, 0.1.0-commit.42db49c5d33228e16f62a9ea012fb09e2af9c5e0]",
-        "resolved": "0.1.0-commit.42db49c5d33228e16f62a9ea012fb09e2af9c5e0",
-        "contentHash": "NcIsW1SuKbqPLeEX072GIXBGab0laxxIBtwMZqQZZZTmPnARwWybX0b+HiL3xJQ2k5ColZbGZN8jko8F5zqpKQ==",
+        "requested": "[0.1.0-commit.2077bbf09fd2431cac613f0331feaf69ce599ea0, 0.1.0-commit.2077bbf09fd2431cac613f0331feaf69ce599ea0]",
+        "resolved": "0.1.0-commit.2077bbf09fd2431cac613f0331feaf69ce599ea0",
+        "contentHash": "xyDBdURSGCag5QGGo5GG7yqCqs9I4s4x9V7g7L+3gwVR7OYVXlIGxtALzweChc9/0CPhUXI0lNLgeBzANCKh2Q==",
         "dependencies": {
-          "Franthropy.Filtering": "0.1.0-commit.42db49c5d33228e16f62a9ea012fb09e2af9c5e0"
+          "Franthropy.Filtering": "0.1.0-commit.2077bbf09fd2431cac613f0331feaf69ce599ea0"
         }
       },
       "Franthropy.Web": {
         "type": "Direct",
-        "requested": "[0.1.0-commit.42db49c5d33228e16f62a9ea012fb09e2af9c5e0, 0.1.0-commit.42db49c5d33228e16f62a9ea012fb09e2af9c5e0]",
-        "resolved": "0.1.0-commit.42db49c5d33228e16f62a9ea012fb09e2af9c5e0",
-        "contentHash": "GTFIC1SVD3JJet0AykfZBo7hJ1/Ny4s99ucPPghqWVG8uaYYl1g9+gPZmMEu/MgPRZwcd8sIGyTPX8skdACo/w==",
+        "requested": "[0.1.0-commit.2077bbf09fd2431cac613f0331feaf69ce599ea0, 0.1.0-commit.2077bbf09fd2431cac613f0331feaf69ce599ea0]",
+        "resolved": "0.1.0-commit.2077bbf09fd2431cac613f0331feaf69ce599ea0",
+        "contentHash": "XfEsZt8dO/4q2PW34Y9SQNz+y+3eXeL8BwR8wRf7RE03sWXTocutqeFyPMZ+00iu4TOiX2vbibM5AP10/9MsMw==",
         "dependencies": {
-          "Franthropy.FFXIV": "0.1.0-commit.42db49c5d33228e16f62a9ea012fb09e2af9c5e0",
-          "Franthropy.Filtering": "0.1.0-commit.42db49c5d33228e16f62a9ea012fb09e2af9c5e0",
+          "Franthropy.FFXIV": "0.1.0-commit.2077bbf09fd2431cac613f0331feaf69ce599ea0",
+          "Franthropy.Filtering": "0.1.0-commit.2077bbf09fd2431cac613f0331feaf69ce599ea0",
           "Microsoft.AspNetCore.Components.Web": "10.0.8"
         }
       },
@@ -72,8 +72,8 @@
       },
       "Franthropy.Filtering": {
         "type": "Transitive",
-        "resolved": "0.1.0-commit.42db49c5d33228e16f62a9ea012fb09e2af9c5e0",
-        "contentHash": "NJ+KMLxmIZBefQJCj0d9PVj8TVlzHVfLE9oxqbxvKZYhPEM9HPgT4ay6nHYL9MAiDUZdW2qQcOCo9hV/u753jw=="
+        "resolved": "0.1.0-commit.2077bbf09fd2431cac613f0331feaf69ce599ea0",
+        "contentHash": "imoUAH4/JkY3zauaBJzG1ORvwECF+DbNlIQo0Hlcjb2gCnOIgYfhQh5VLWqai+DKrxZif0+jXzyIkk1OvRIxjg=="
       },
       "Microsoft.AspNetCore.Authorization": {
         "type": "Transitive",
@@ -315,7 +315,7 @@
       "marketmafioso.contracts": {
         "type": "Project",
         "dependencies": {
-          "Franthropy.Filtering": "[0.1.0-commit.42db49c5d33228e16f62a9ea012fb09e2af9c5e0, 0.1.0-commit.42db49c5d33228e16f62a9ea012fb09e2af9c5e0]"
+          "Franthropy.Filtering": "[0.1.0-commit.2077bbf09fd2431cac613f0331feaf69ce599ea0, 0.1.0-commit.2077bbf09fd2431cac613f0331feaf69ce599ea0]"
         }
       }
     },
