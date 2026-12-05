@@ -16,18 +16,34 @@ public sealed class MarketBoardItemSearchDriver
     private const string ItemSearchAddon = "ItemSearch";
     private const string ItemSearchResultAddon = "ItemSearchResult";
 
+    // An InputRejected submit has already written the text and fired TextChanged + Enter into the live window, so
+    // every retry is a real input dispatch. Space them out and stop after a fixed number for the same item search.
+    internal const int MaximumRejectedSearchSubmits = 3;
+    internal static readonly TimeSpan RejectedSearchSubmitSpacing = TimeSpan.FromSeconds(2);
+    // A caller that comes back for the same item well after the cap tripped is a deliberate new attempt, not a loop.
+    internal static readonly TimeSpan RejectedSearchSubmitEpisodeExpiry = TimeSpan.FromSeconds(30);
+    internal const string SearchSubmitFailedStatus = "SearchSubmitFailed";
+    internal const string SearchSubmitRetryPendingStatus = "SearchSubmitRetryPending";
+
     private readonly IGameGui gameGui;
     private readonly IMarketBoardBrowseRuntime browseRuntime;
+    private readonly Action<string>? warn;
+    private readonly Func<long> monotonicMilliseconds;
     private string? lastReturnedTerminalOperationId;
     private MarketBoardBrowseOwner? submittedSearchOwner;
     private uint submittedSearchItemId;
+    private RejectedSubmitEpisode? rejectedSubmits;
 
     public MarketBoardItemSearchDriver(
         IGameGui gameGui,
-        IMarketBoardBrowseRuntime browseRuntime)
+        IMarketBoardBrowseRuntime browseRuntime,
+        Action<string>? warn = null,
+        Func<long>? monotonicMilliseconds = null)
     {
         this.gameGui = gameGui ?? throw new ArgumentNullException(nameof(gameGui));
         this.browseRuntime = browseRuntime ?? throw new ArgumentNullException(nameof(browseRuntime));
+        this.warn = warn;
+        this.monotonicMilliseconds = monotonicMilliseconds ?? (() => Environment.TickCount64);
     }
 
     public unsafe MarketBoardItemSearchResult Search(
@@ -125,6 +141,8 @@ public sealed class MarketBoardItemSearchDriver
         var addon = gameGui.GetAddonByName<AddonItemSearch>(ItemSearchAddon, 1);
         if (addon == null || !addon->AtkUnitBase.IsReady || !addon->AtkUnitBase.IsVisible)
         {
+            // The board closed, so its search session ended; a reopened board gets a fresh rejection budget.
+            rejectedSubmits = null;
             return new MarketBoardItemSearchResult
             {
                 Status = "MarketBoardNotOpen",
@@ -185,6 +203,7 @@ public sealed class MarketBoardItemSearchDriver
         if (TryOpenExactItemResult(addon, agent, itemId, owner, details, out var blockedBrowse))
         {
             ClearSubmittedSearch();
+            rejectedSubmits = null;
             var browse = browseRuntime.Snapshot;
             return BuildBrowseResult(searchText, browse, details);
         }
@@ -224,19 +243,74 @@ public sealed class MarketBoardItemSearchDriver
             };
         }
 
+        var nowMs = monotonicMilliseconds();
+        var boardSession = (nint)addon;
+        if (rejectedSubmits is { } episode &&
+            (episode.Owner != owner ||
+             episode.ItemId != itemId ||
+             episode.BoardSession != boardSession ||
+             nowMs - episode.LastRejectedAtMs >= (long)RejectedSearchSubmitEpisodeExpiry.TotalMilliseconds))
+        {
+            rejectedSubmits = null;
+        }
+
+        if (rejectedSubmits is { } rejected)
+        {
+            AddRejectedSubmitDetails(details, rejected, nowMs);
+            if (rejected.Count >= MaximumRejectedSearchSubmits)
+                return BuildRejectedSubmitCapResult(rejected, searchText, itemId, details);
+
+            var spacingRemainingMs = rejected.LastRejectedAtMs + (long)RejectedSearchSubmitSpacing.TotalMilliseconds - nowMs;
+            if (spacingRemainingMs > 0)
+            {
+                details["rejectedSubmitSpacingRemainingMs"] = spacingRemainingMs.ToString(CultureInfo.InvariantCulture);
+                return new MarketBoardItemSearchResult
+                {
+                    Status = SearchSubmitRetryPendingStatus,
+                    Message =
+                        $"The market board ignored search submission {rejected.Count}/{MaximumRejectedSearchSubmits} for {searchText} ({itemId}); " +
+                        $"resubmitting in {spacingRemainingMs / 1000d:N1}s.",
+                    Details = details,
+                };
+            }
+        }
+
         if (!TrySubmitSearchWithTextInputEnter(addon, agent, itemId, searchText, details))
         {
-            // Both refusals happen before any text or callback reaches the window, so nothing was sent: keep
-            // polling inside the item-search deadline instead of failing the stop.
-            details.TryGetValue("searchSubmitStatus", out var notReady);
+            details.TryGetValue("searchSubmitStatus", out var submitStatus);
+            if (string.Equals(submitStatus, "InputRejected", StringComparison.Ordinal))
+            {
+                // Post-dispatch: the text and both callbacks already reached the window and the game ignored them.
+                // Count it so retries stay spaced and bounded instead of re-firing input every poll.
+                var recorded = rejectedSubmits is { } prior
+                    ? prior with { Count = prior.Count + 1, LastRejectedAtMs = nowMs }
+                    : new RejectedSubmitEpisode(owner, itemId, boardSession, 1, nowMs, nowMs);
+                rejectedSubmits = recorded;
+                AddRejectedSubmitDetails(details, recorded, nowMs);
+                if (recorded.Count >= MaximumRejectedSearchSubmits)
+                    return BuildRejectedSubmitCapResult(recorded, searchText, itemId, details);
+
+                return new MarketBoardItemSearchResult
+                {
+                    Status = SearchSubmitRetryPendingStatus,
+                    Message =
+                        $"The market board ignored search submission {recorded.Count}/{MaximumRejectedSearchSubmits} for {searchText} ({itemId}); " +
+                        $"resubmitting in {RejectedSearchSubmitSpacing.TotalSeconds:N1}s.",
+                    Details = details,
+                };
+            }
+
+            // TextInputUnavailable and TextInputCallbackUnavailable refuse before any text or callback reaches the
+            // window, so nothing was sent: keep polling inside the caller's item-search deadline.
             return new MarketBoardItemSearchResult
             {
                 Status = "SearchInputNotReady",
-                Message = $"Waiting for the market board search input before searching {searchText} ({itemId}): {notReady ?? "not ready"}.",
+                Message = $"Waiting for the market board search input before searching {searchText} ({itemId}): {submitStatus ?? "not ready"}.",
                 Details = details,
             };
         }
 
+        rejectedSubmits = null;
         details["partialSearchAfter"] = addon->PartialMatch.ToString();
         AddAgentDetails(details, agent);
         details["searchAgentStillWorking"] = false.ToString();
@@ -787,6 +861,55 @@ public sealed class MarketBoardItemSearchDriver
         submittedSearchItemId = 0;
     }
 
+    private static void AddRejectedSubmitDetails(
+        IDictionary<string, string?> details,
+        RejectedSubmitEpisode episode,
+        long nowMs)
+    {
+        details["rejectedSubmitCount"] = episode.Count.ToString(CultureInfo.InvariantCulture);
+        details["rejectedSubmitLimit"] = MaximumRejectedSearchSubmits.ToString(CultureInfo.InvariantCulture);
+        details["rejectedSubmitSpacingMs"] =
+            ((long)RejectedSearchSubmitSpacing.TotalMilliseconds).ToString(CultureInfo.InvariantCulture);
+        details["rejectedSubmitElapsedMs"] =
+            Math.Max(0, nowMs - episode.FirstRejectedAtMs).ToString(CultureInfo.InvariantCulture);
+    }
+
+    private MarketBoardItemSearchResult BuildRejectedSubmitCapResult(
+        RejectedSubmitEpisode episode,
+        string searchText,
+        uint itemId,
+        IDictionary<string, string?> details)
+    {
+        var elapsedSeconds = Math.Max(0, episode.LastRejectedAtMs - episode.FirstRejectedAtMs) / 1000d;
+        details["rejectedSubmitCapReached"] = true.ToString();
+        var message =
+            $"The market board ignored {episode.Count} search submissions for {searchText} ({itemId}) over {elapsedSeconds:N1}s " +
+            $"(limit {MaximumRejectedSearchSubmits}, spaced {RejectedSearchSubmitSpacing.TotalSeconds:N0}s apart); after each Enter the " +
+            "search agent never started (IsPartialSearching and IsItemPushPending stayed false), no search button click was sent " +
+            "and no result window opened. Stopped resubmitting. The game may have changed the search UI.";
+        if (!episode.Reported)
+        {
+            rejectedSubmits = episode with { Reported = true };
+            warn?.Invoke($"[MarketMafioso] {message} Owner {episode.Owner}.");
+        }
+
+        return new MarketBoardItemSearchResult
+        {
+            Status = SearchSubmitFailedStatus,
+            Message = message,
+            Details = new Dictionary<string, string?>(details),
+        };
+    }
+
+    private sealed record RejectedSubmitEpisode(
+        MarketBoardBrowseOwner Owner,
+        uint ItemId,
+        nint BoardSession,
+        int Count,
+        long FirstRejectedAtMs,
+        long LastRejectedAtMs,
+        bool Reported = false);
+
     private static MarketBoardItemSearchResult BuildBrowseResult(
         string itemName,
         MarketBoardBrowseSnapshot browse,
@@ -978,6 +1101,13 @@ public sealed record MarketBoardItemSearchResult
         string.Equals(Status, "ListingsReady", StringComparison.OrdinalIgnoreCase);
     public bool IsInProgress =>
         BrowseEvidence?.IsActive == true ||
-        Status is "MarketBoardNotOpen" or "ModeReset" or "StaleListingsClosed" or "SearchSent" or "SearchInputNotReady";
+        Status is "MarketBoardNotOpen" or "ModeReset" or "StaleListingsClosed" or "SearchSent" or "SearchInputNotReady" or
+            MarketBoardItemSearchDriver.SearchSubmitRetryPendingStatus;
+    /// <summary>
+    /// The driver stopped dispatching search input for this item because the game kept ignoring it; terminal until
+    /// the item, owner or board session changes.
+    /// </summary>
+    public bool SearchSubmitRejected =>
+        string.Equals(Status, MarketBoardItemSearchDriver.SearchSubmitFailedStatus, StringComparison.Ordinal);
 }
 

@@ -21,6 +21,11 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
     // number of times per item and stop. The 0x70000002 lockout is a different failure code and never retried.
     private static readonly TimeSpan ServerRejectionRetryBackoff = TimeSpan.FromSeconds(2);
     private const int MaximumServerRejectionRetries = 3;
+    // The item-search operation has no deadline of its own: once a browse is armed, its progress-aware browse gate
+    // owns liveness. Before that nothing did, so a stream of non-terminal local statuses (input not ready, spaced
+    // resubmits, a submit latch that never produced results) could hold the stop open indefinitely. This bounds the
+    // pre-browse phase; a healthy search arms its browse within a few seconds (one submit plus request spacing).
+    internal static readonly TimeSpan ItemSearchPreBrowseTimeout = TimeSpan.FromSeconds(45);
     private static readonly TimeSpan SameDataCenterWorldTravelArrivalOperationTimeout = TimeSpan.FromMinutes(3);
     private static readonly TimeSpan DataCenterTravelArrivalOperationTimeout = TimeSpan.FromMinutes(6);
     private static readonly TimeSpan MarketBoardPurchaseConfirmationWatchdog = TimeSpan.FromSeconds(15);
@@ -90,6 +95,7 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
     private bool ownsLocalApproachNavigation;
     private string? retainedRecoveryBrowseOperationId;
     private string? serverRejectionRetryKey;
+    private string? itemSearchBrowseArmedOperationId;
     private int serverRejectionRetryCount;
     private string? lastFeedbackState;
     private bool userPaused;
@@ -1579,6 +1585,9 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
             var operationResult = ObserveItemSearchOperation(operation, searchResult);
             if (operationResult.Disposition == MarketAcquisitionRouteOperationDisposition.Pending)
             {
+                if (TryFailStalledPreBrowseItemSearch(operationResult, activeLine, currentWorld, searchResult))
+                    return;
+
                 if (TryObserveConclusiveListingPrefix(operation, activeLine, currentWorld, searchResult.BrowseEvidence))
                     return;
 
@@ -1645,6 +1654,48 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
         runner.ClearSearchSubmission(message);
         state.AcquisitionStatus = message;
         state.NextRouteMonitorUtc = clock.UtcNow.Add(ServerRejectionRetryBackoff);
+        return true;
+    }
+
+    private bool TryFailStalledPreBrowseItemSearch(
+        MarketAcquisitionRouteOperationSnapshot operation,
+        MarketAcquisitionRequestView activeLine,
+        string currentWorld,
+        MarketBoardItemSearchResult searchResult)
+    {
+        if (string.Equals(itemSearchBrowseArmedOperationId, operation.OperationId, StringComparison.Ordinal))
+            return false;
+
+        if (searchResult.BrowseEvidence is { Owner: MarketBoardBrowseOwner.MarketAcquisition, OperationId: { Length: > 0 } browseId } browse &&
+            browse.ItemId == activeLine.ItemId &&
+            !string.Equals(browseId, retainedRecoveryBrowseOperationId, StringComparison.Ordinal))
+        {
+            itemSearchBrowseArmedOperationId = operation.OperationId;
+            return false;
+        }
+
+        var elapsedMilliseconds = clock.MonotonicMilliseconds - operation.StartedAtMonotonicMilliseconds;
+        if (elapsedMilliseconds < (long)ItemSearchPreBrowseTimeout.TotalMilliseconds)
+            return false;
+
+        var message =
+            $"Market board item search for {FormatItem(activeLine)} on {currentWorld} did not start a browse within the " +
+            $"{ItemSearchPreBrowseTimeout.TotalSeconds:N0}s pre-browse limit ({elapsedMilliseconds / 1000d:N1}s elapsed); " +
+            $"last search status {searchResult.Status}: {searchResult.Message}";
+        var failed = operationExecutor.Observe(
+            new MarketAcquisitionRouteOperationObservation
+            {
+                OperationId = operation.OperationId,
+                Disposition = MarketAcquisitionRouteOperationDisposition.Failed,
+                Message = message,
+                Details = searchResult.Details,
+            },
+            clock.UtcNow,
+            clock.MonotonicMilliseconds);
+        if (failed.Snapshot != null)
+            runner.RecordRouteOperationSnapshot(failed.Snapshot);
+        marketBoard.AbandonBrowse(message);
+        UpdateStatus(FailRoute(message));
         return true;
     }
 
@@ -2212,7 +2263,8 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
             activeLine.ItemName,
             MarketBoardItemSearchIntent.RequireFreshBrowse,
             state.PurchaseRecoveryPreviousBrowseOperationId);
-        if (search.BrowseEvidence?.IsFailed == true)
+        // A capped search-submit rejection is terminal; returning it as a pending read would re-poll it forever.
+        if (search.BrowseEvidence?.IsFailed == true || search.SearchSubmitRejected)
             throw new InvalidOperationException(search.Message);
         var recoveredRead = marketBoard.ReadCurrentListings(currentWorld);
         var recoveredPriceComplete = search.BrowseEvidence?.OperationId != state.PurchaseRecoveryPreviousBrowseOperationId &&
@@ -2924,6 +2976,8 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
             state.PurchaseRecoveryPreviousBrowseOperationId);
         if (search.ReadyForListings)
             return marketBoard.ReadCurrentListings(context.GetCurrentWorldName());
+        if (search.SearchSubmitRejected)
+            throw new InvalidOperationException(search.Message);
 
         var browse = search.BrowseEvidence;
         return new MarketBoardReadResult
