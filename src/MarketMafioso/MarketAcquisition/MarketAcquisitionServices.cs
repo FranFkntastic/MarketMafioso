@@ -129,7 +129,8 @@ internal sealed class MarketAcquisitionServices : IDisposable
         ListingReader = new MarketBoardListingReader(marketBoardBrowseRuntime);
         var marketBoardItemSearchDriver = new MarketBoardItemSearchDriver(
             Plugin.GameGui,
-            marketBoardBrowseRuntime);
+            marketBoardBrowseRuntime,
+            message => log.Warning("{Message}", message));
         var marketBoardInputCaptureReader = new MarketBoardInputCaptureReader(Plugin.GameGui);
         var marketBoardPurchaseAdapter = new DalamudMarketBoardPurchaseAdapter(Plugin.GameGui, log);
         var marketBoardPurchaseExecutor = new MarketBoardPurchaseExecutor(marketBoardPurchaseAdapter);

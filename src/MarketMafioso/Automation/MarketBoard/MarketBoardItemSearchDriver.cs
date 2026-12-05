@@ -16,18 +16,38 @@ public sealed class MarketBoardItemSearchDriver
     private const string ItemSearchAddon = "ItemSearch";
     private const string ItemSearchResultAddon = "ItemSearchResult";
 
+    // An InputRejected submit has already written the text and fired TextChanged + Enter into the live window, so
+    // every retry is a real input dispatch. Space them out and stop after a fixed number for the same item search.
+    internal const int MaximumRejectedSearchSubmits = 3;
+    internal static readonly TimeSpan RejectedSearchSubmitSpacing = TimeSpan.FromSeconds(2);
+    // A caller that comes back for the same item well after the cap tripped is a deliberate new attempt, not a loop.
+    internal static readonly TimeSpan RejectedSearchSubmitEpisodeExpiry = TimeSpan.FromSeconds(30);
+    internal const string SearchSubmitFailedStatus = "SearchSubmitFailed";
+    internal const string SearchSubmitRetryPendingStatus = "SearchSubmitRetryPending";
+    // Since 7.58 the Enter callback's effect shows up a frame or more later (the listing page clears, then streams).
+    // A dispatched submit gets this long to show search activity before it counts as ignored.
+    internal static readonly TimeSpan SearchSubmitConfirmationWindow = TimeSpan.FromSeconds(2);
+    internal const string ExactItemNotFoundStatus = "ExactItemNotFound";
+    internal const string ExactItemNotOnCurrentPageStatus = "ExactItemNotOnCurrentPage";
+
     private readonly IGameGui gameGui;
     private readonly IMarketBoardBrowseRuntime browseRuntime;
+    private readonly Action<string>? warn;
+    private readonly Func<long> monotonicMilliseconds;
     private string? lastReturnedTerminalOperationId;
-    private MarketBoardBrowseOwner? submittedSearchOwner;
-    private uint submittedSearchItemId;
+    private SubmittedSearch? submittedSearch;
+    private RejectedSubmitEpisode? rejectedSubmits;
 
     public MarketBoardItemSearchDriver(
         IGameGui gameGui,
-        IMarketBoardBrowseRuntime browseRuntime)
+        IMarketBoardBrowseRuntime browseRuntime,
+        Action<string>? warn = null,
+        Func<long>? monotonicMilliseconds = null)
     {
         this.gameGui = gameGui ?? throw new ArgumentNullException(nameof(gameGui));
         this.browseRuntime = browseRuntime ?? throw new ArgumentNullException(nameof(browseRuntime));
+        this.warn = warn;
+        this.monotonicMilliseconds = monotonicMilliseconds ?? (() => Environment.TickCount64);
     }
 
     public unsafe MarketBoardItemSearchResult Search(
@@ -99,7 +119,7 @@ public sealed class MarketBoardItemSearchDriver
                 BrowseEvidence = observedBrowse,
             };
         }
-        else if (submittedSearchOwner != owner || submittedSearchItemId != itemId)
+        else if (submittedSearch is { } latched && (latched.Owner != owner || latched.ItemId != itemId))
         {
             ClearSubmittedSearch();
         }
@@ -125,6 +145,8 @@ public sealed class MarketBoardItemSearchDriver
         var addon = gameGui.GetAddonByName<AddonItemSearch>(ItemSearchAddon, 1);
         if (addon == null || !addon->AtkUnitBase.IsReady || !addon->AtkUnitBase.IsVisible)
         {
+            // The board closed, so its search session ended; a reopened board gets a fresh rejection budget.
+            rejectedSubmits = null;
             return new MarketBoardItemSearchResult
             {
                 Status = "MarketBoardNotOpen",
@@ -162,29 +184,54 @@ public sealed class MarketBoardItemSearchDriver
                 addon->PartialSearchCheckBox->AtkComponentButton.SetChecked(false);
         }
 
-        AddAgentDetails(details, agent);
-        if (IsSearchAgentStillWorking(agent))
+        var boardSession = (nint)addon;
+        var nowMs = monotonicMilliseconds();
+        if (submittedSearch is { } priorSubmission &&
+            (priorSubmission.Owner != owner ||
+             priorSubmission.ItemId != itemId ||
+             priorSubmission.BoardSession != boardSession ||
+             !string.Equals(priorSubmission.SearchText, searchText, StringComparison.OrdinalIgnoreCase)))
         {
-            var agentIsPartialSearching = agent != null && agent->IsPartialSearching;
-            var agentIsItemPushPending = agent != null && agent->IsItemPushPending;
+            // A reopened board or a different item search: the earlier dispatch says nothing about this one.
+            ClearSubmittedSearch();
+        }
+
+        var results = MarketBoardAgentSearchResults.Read(agent);
+        AddAgentDetails(details, agent, results);
+        if (submittedSearch is { Confirmed: false } unconfirmed &&
+            ShowsSubmittedSearch(results, searchText, unconfirmed.Before))
+        {
+            submittedSearch = unconfirmed with { Confirmed = true };
+            rejectedSubmits = null;
+        }
+
+        AddSubmissionDetails(details, submittedSearch, nowMs);
+
+        // Streaming only counts once we dispatched this search ourselves: a listing page left unloaded for the same
+        // text by an earlier session must not hold the driver in a wait it never started.
+        var listingStreamingForSubmit = submittedSearch != null && results.IsStreamingFor(searchText);
+        if (results.LegacyWorking || listingStreamingForSubmit)
+        {
             details["searchAgentStillWorking"] = true.ToString();
-            details["searchAgentExactItemVisible"] = AgentContainsItem(agent, itemId).ToString();
-            details["submitAgentIsPartialSearching"] = agentIsPartialSearching.ToString();
-            details["submitAgentIsItemPushPending"] = agentIsItemPushPending.ToString();
+            details["searchAgentWorkSource"] = results.LegacyWorking ? "LegacyFlags" : "ListingPageStreaming";
+            details["searchAgentExactItemVisible"] = results.Contains(itemId).ToString();
             details["searchSource"] = "AgentPredicate";
             details["partialSearchAfter"] = addon->PartialMatch.ToString();
 
             return new MarketBoardItemSearchResult
             {
                 Status = "SearchSent",
-                Message = $"Waiting for market board item search results for {searchText} ({itemId}).",
+                Message = results.LegacyWorking
+                    ? $"Waiting for market board item search results for {searchText} ({itemId})."
+                    : $"Waiting for the market board to finish loading {searchText} results ({results.Count} so far) before selecting item {itemId}.",
                 Details = details,
             };
         }
 
-        if (TryOpenExactItemResult(addon, agent, itemId, owner, details, out var blockedBrowse))
+        if (TryOpenExactItemResult(addon, agent, results, itemId, owner, details, out var blockedBrowse))
         {
             ClearSubmittedSearch();
+            rejectedSubmits = null;
             var browse = browseRuntime.Snapshot;
             return BuildBrowseResult(searchText, browse, details);
         }
@@ -213,35 +260,97 @@ public sealed class MarketBoardItemSearchDriver
             };
         }
 
-        if (submittedSearchOwner == owner && submittedSearchItemId == itemId)
+        if (submittedSearch is { } submission)
         {
-            details["searchSubmissionLatched"] = true.ToString();
-            return new MarketBoardItemSearchResult
+            if (submission.Confirmed)
             {
-                Status = "SearchSent",
-                Message = $"Waiting for the exact market-board item result for {searchText} ({itemId}); the text search will not be resent.",
-                Details = details,
-            };
+                if (TryBuildExactItemMissingResult(results, searchText, itemId, details, out var missing))
+                    return missing;
+
+                details["searchSubmissionLatched"] = true.ToString();
+                return new MarketBoardItemSearchResult
+                {
+                    Status = "SearchSent",
+                    Message = $"Waiting for the exact market-board item result for {searchText} ({itemId}); the text search will not be resent.",
+                    Details = details,
+                };
+            }
+
+            var awaitingMs = nowMs - submission.DispatchedAtMs;
+            if (awaitingMs < (long)SearchSubmitConfirmationWindow.TotalMilliseconds)
+            {
+                return new MarketBoardItemSearchResult
+                {
+                    Status = "SearchSent",
+                    Message =
+                        $"Waiting for the market board to start the {searchText} ({itemId}) search; no listing-page or search-agent " +
+                        $"activity yet {awaitingMs}ms after Enter.",
+                    Details = details,
+                };
+            }
+
+            // The text and both callbacks reached the window, but the confirmation window passed without the listing
+            // page or the legacy agent flags showing this search. Count it as ignored; resubmits stay spaced and capped.
+            ClearSubmittedSearch();
+            var recorded = RecordRejectedSubmit(owner, itemId, boardSession, submission.DispatchedAtMs);
+            AddRejectedSubmitDetails(details, recorded, nowMs);
+            details["searchSubmitStatus"] = "InputRejected";
+            if (recorded.Count >= MaximumRejectedSearchSubmits)
+                return BuildRejectedSubmitCapResult(recorded, searchText, itemId, details);
         }
 
-        if (!TrySubmitSearchWithTextInputEnter(addon, agent, itemId, searchText, details))
+        if (rejectedSubmits is { } episode &&
+            (episode.Owner != owner ||
+             episode.ItemId != itemId ||
+             episode.BoardSession != boardSession ||
+             nowMs - episode.LastRejectedAtMs >= (long)RejectedSearchSubmitEpisodeExpiry.TotalMilliseconds))
         {
-            // Both refusals happen before any text or callback reaches the window, so nothing was sent: keep
-            // polling inside the item-search deadline instead of failing the stop.
-            details.TryGetValue("searchSubmitStatus", out var notReady);
+            rejectedSubmits = null;
+        }
+
+        if (rejectedSubmits is { } rejected)
+        {
+            AddRejectedSubmitDetails(details, rejected, nowMs);
+            if (rejected.Count >= MaximumRejectedSearchSubmits)
+                return BuildRejectedSubmitCapResult(rejected, searchText, itemId, details);
+
+            // Spacing runs from the ignored dispatch, so a submit that just timed out its confirmation window resends now.
+            var spacingRemainingMs = rejected.LastRejectedAtMs + (long)RejectedSearchSubmitSpacing.TotalMilliseconds - nowMs;
+            if (spacingRemainingMs > 0)
+            {
+                details["rejectedSubmitSpacingRemainingMs"] = spacingRemainingMs.ToString(CultureInfo.InvariantCulture);
+                return new MarketBoardItemSearchResult
+                {
+                    Status = SearchSubmitRetryPendingStatus,
+                    Message =
+                        $"The market board ignored search submission {rejected.Count}/{MaximumRejectedSearchSubmits} for {searchText} ({itemId}); " +
+                        $"resubmitting in {spacingRemainingMs / 1000d:N1}s.",
+                    Details = details,
+                };
+            }
+        }
+
+        if (!TrySubmitSearchWithTextInputEnter(addon, agent, itemId, searchText, details, out var beforeSubmit, out var confirmedAtDispatch))
+        {
+            // Only pre-dispatch refusals land here (TextInputUnavailable, TextInputCallbackUnavailable): no text or
+            // callback reached the window, so polling again inside the caller's item-search deadline sends nothing.
+            // A dispatched Enter never returns false; whether the game ran it is judged by the confirmation window above.
+            details.TryGetValue("searchSubmitStatus", out var submitStatus);
             return new MarketBoardItemSearchResult
             {
                 Status = "SearchInputNotReady",
-                Message = $"Waiting for the market board search input before searching {searchText} ({itemId}): {notReady ?? "not ready"}.",
+                Message = $"Waiting for the market board search input before searching {searchText} ({itemId}): {submitStatus ?? "not ready"}.",
                 Details = details,
             };
         }
 
+        submittedSearch = new SubmittedSearch(owner, itemId, boardSession, searchText, nowMs, beforeSubmit, confirmedAtDispatch);
+        if (confirmedAtDispatch)
+            rejectedSubmits = null;
         details["partialSearchAfter"] = addon->PartialMatch.ToString();
-        AddAgentDetails(details, agent);
+        AddAgentDetails(details, agent, MarketBoardAgentSearchResults.Read(agent));
+        AddSubmissionDetails(details, submittedSearch, nowMs);
         details["searchAgentStillWorking"] = false.ToString();
-        submittedSearchOwner = owner;
-        submittedSearchItemId = itemId;
 
         return new MarketBoardItemSearchResult
         {
@@ -291,9 +400,10 @@ public sealed class MarketBoardItemSearchDriver
             ["resultListItemCount"] = resultListItemCount.ToString(),
             ["itemSearchResultVisible"] = false.ToString(),
         };
-        AddAgentDetails(details, agent);
+        var results = MarketBoardAgentSearchResults.Read(agent);
+        AddAgentDetails(details, agent, results);
 
-        var exactItemVisible = AgentContainsItem(agent, itemId);
+        var exactItemVisible = results.Contains(itemId);
         details["exactItemVisibleInAgent"] = exactItemVisible.ToString();
         if (resultListItemCount > 0 || exactItemVisible)
         {
@@ -328,11 +438,6 @@ public sealed class MarketBoardItemSearchDriver
     internal static bool ShouldDisablePartialSearch(bool partialSearchEnabled)
     {
         return false;
-    }
-
-    internal static unsafe bool IsSearchAgentStillWorking(AgentItemSearch* agent)
-    {
-        return agent != null && (agent->IsPartialSearching || agent->IsItemPushPending);
     }
 
     internal static bool IsOpenListingResultForRequestedItem(uint requestedItemId, uint openResultItemId)
@@ -452,8 +557,12 @@ public sealed class MarketBoardItemSearchDriver
         AgentItemSearch* agent,
         uint itemId,
         string searchText,
-        IDictionary<string, string?> details)
+        IDictionary<string, string?> details,
+        out MarketBoardAgentSearchResults before,
+        out bool confirmedAtDispatch)
     {
+        before = MarketBoardAgentSearchResults.Read(agent);
+        confirmedAtDispatch = false;
         var input = addon->SearchTextInput;
         details["searchTextInputAvailable"] = (input != null).ToString();
         if (input == null)
@@ -474,9 +583,9 @@ public sealed class MarketBoardItemSearchDriver
         };
         var textInputWasActive = inputBase->IsActive;
         var searchButtonWasEnabled = addon->SearchButton != null && addon->SearchButton->IsEnabled;
-        var exactItemVisible = AgentContainsItem(agent, itemId);
-        var agentIsPartialSearching = agent != null && agent->IsPartialSearching;
-        var agentIsItemPushPending = agent != null && agent->IsItemPushPending;
+        var exactItemVisible = before.Contains(itemId);
+        var agentIsPartialSearching = before.LegacyIsPartialSearching;
+        var agentIsItemPushPending = before.LegacyIsItemPushPending;
         var submitStrategy = ChooseSearchSubmitStrategy(
             textInputWasActive,
             searchButtonWasEnabled,
@@ -487,6 +596,7 @@ public sealed class MarketBoardItemSearchDriver
         details["submitExactItemVisibleBefore"] = exactItemVisible.ToString();
         details["submitAgentIsPartialSearchingBefore"] = agentIsPartialSearching.ToString();
         details["submitAgentIsItemPushPendingBefore"] = agentIsItemPushPending.ToString();
+        AddSubmitSnapshotDetails(details, "Before", before);
         details["textInputCallbackAvailable"] = (inputBase->Callback != null).ToString();
         details["textInputCallbackEventKind"] = inputBase->CallbackEventKind.ToString();
         details["textInputWasActive"] = textInputWasActive.ToString();
@@ -568,9 +678,11 @@ public sealed class MarketBoardItemSearchDriver
             searchButtonClickSent = TryClickSearchButton(addon, details);
 
         var itemSearchResultVisible = IsAddonReady(gameGui.GetAddonByName<AtkUnitBase>(ItemSearchResultAddon, 1));
-        exactItemVisible = AgentContainsItem(agent, itemId);
-        agentIsPartialSearching = agent != null && agent->IsPartialSearching;
-        agentIsItemPushPending = agent != null && agent->IsItemPushPending;
+        var after = MarketBoardAgentSearchResults.Read(agent);
+        // Only the legacy buffer can vouch for a target on its own; a listing-page hit has to belong to this search.
+        exactItemVisible = after.Source == MarketBoardAgentSearchResultSource.LegacyBuffer && after.Contains(itemId);
+        agentIsPartialSearching = after.LegacyIsPartialSearching;
+        agentIsItemPushPending = after.LegacyIsItemPushPending;
         details["searchButtonEnabledBeforeEnter"] = searchButtonEnabledBeforeEnter.ToString();
         details["searchButtonEnabledAfterCallbacks"] = searchButtonEnabledAfterCallbacks.ToString();
         details["searchButtonClickSent"] = searchButtonClickSent.ToString();
@@ -578,15 +690,44 @@ public sealed class MarketBoardItemSearchDriver
         details["submitAgentIsPartialSearchingAfter"] = agentIsPartialSearching.ToString();
         details["submitAgentIsItemPushPendingAfter"] = agentIsItemPushPending.ToString();
         details["submitItemSearchResultVisibleAfter"] = itemSearchResultVisible.ToString();
-        var submitAccepted = IsSearchSubmitAccepted(
+        AddSubmitSnapshotDetails(details, "After", after);
+        var legacyAccepted = IsSearchSubmitAccepted(
             exactItemVisible,
             agentIsPartialSearching,
             agentIsItemPushPending,
             searchButtonClickSent,
             itemSearchResultVisible);
-        details["searchSubmitAccepted"] = submitAccepted.ToString();
-        details["searchSubmitStatus"] = submitAccepted ? "Submitted" : "InputRejected";
-        return submitAccepted;
+        var listingAccepted = ShowsSubmittedSearch(after, searchText, before);
+        confirmedAtDispatch = legacyAccepted || listingAccepted;
+        details["searchSubmitAccepted"] = confirmedAtDispatch.ToString();
+        details["searchSubmitEvidence"] = legacyAccepted
+            ? "LegacyAgent"
+            : listingAccepted ? "ListingPage" : "None";
+        // Without same-frame evidence the submit is still dispatched; the caller waits out the confirmation window.
+        details["searchSubmitStatus"] = confirmedAtDispatch ? "Submitted" : "AwaitingSearchEvidence";
+        return true;
+    }
+
+    /// <summary>
+    /// The agent shows a search for <paramref name="searchText"/> that differs from the pre-submit snapshot, so a
+    /// stale list (another text, or this text left exactly as it was) never counts as the game running the submit.
+    /// </summary>
+    private static bool ShowsSubmittedSearch(
+        MarketBoardAgentSearchResults current,
+        string searchText,
+        MarketBoardAgentSearchResults before) =>
+        current.LegacyWorking ||
+        (current.IsListingFor(searchText) && !current.HasSameListingAs(before));
+
+    private static void AddSubmitSnapshotDetails(
+        IDictionary<string, string?> details,
+        string suffix,
+        MarketBoardAgentSearchResults snapshot)
+    {
+        details[$"submitSearchParam{suffix}"] = snapshot.SearchParam;
+        details[$"submitListingPageLoaded{suffix}"] = snapshot.ListingPageLoaded.ToString();
+        details[$"submitListingPageItemCount{suffix}"] = snapshot.ListingPageItemCount.ToString(CultureInfo.InvariantCulture);
+        details[$"submitResultSource{suffix}"] = snapshot.Source.ToString();
     }
 
     private static unsafe void SetSearchInputText(
@@ -654,6 +795,7 @@ public sealed class MarketBoardItemSearchDriver
     private unsafe bool TryOpenExactItemResult(
         AddonItemSearch* addon,
         AgentItemSearch* agent,
+        MarketBoardAgentSearchResults results,
         uint itemId,
         MarketBoardBrowseOwner owner,
         IDictionary<string, string?> details,
@@ -666,111 +808,166 @@ public sealed class MarketBoardItemSearchDriver
             return false;
         }
 
-        var itemCount = Math.Min((int)agent->ItemCount, 100);
-        if (itemCount <= 0)
+        if (results.Count <= 0)
         {
             details["itemResultSelectStatus"] = "NoAgentItems";
             return false;
         }
 
-        for (var index = 0; index < itemCount; index++)
+        // Rows still streaming in can shift under a click; only select from a finished list.
+        if (!results.IsLoaded)
         {
-            var candidateItemId = agent->ItemBuffer[index];
-            if (candidateItemId != itemId)
-                continue;
+            details["itemResultSelectStatus"] = "ResultsNotLoaded";
+            details["itemResultVisibleWhileLoading"] = results.Contains(itemId).ToString();
+            return false;
+        }
 
-            details["itemResultSelectStatus"] = "ExactMatch";
-            details["itemResultIndex"] = index.ToString();
-            details["itemResultId"] = candidateItemId.ToString();
-            details["resultListItemCount"] = addon->ResultsList == null
-                ? null
-                : addon->ResultsList->GetItemCount().ToString();
+        var index = results.IndexOf(itemId);
+        if (index < 0)
+        {
+            details["itemResultSelectStatus"] = results.HasMultiplePages
+                ? ExactItemNotOnCurrentPageStatus
+                : ExactItemNotFoundStatus;
+            details["agentItemPreview"] = results.FormatPreview();
+            return false;
+        }
 
-            if (addon->ResultsList == null)
-            {
-                details["itemResultSelectStatus"] = "ResultsListUnavailable";
-                return false;
-            }
+        details["itemResultSelectStatus"] = "ExactMatch";
+        details["itemResultIndex"] = index.ToString(CultureInfo.InvariantCulture);
+        details["itemResultId"] = itemId.ToString(CultureInfo.InvariantCulture);
+        details["resultListItemCount"] = addon->ResultsList == null
+            ? null
+            : addon->ResultsList->GetItemCount().ToString();
 
-            details["listIsItemInteractionEnabled"] = addon->ResultsList->IsItemInteractionEnabled.ToString();
-            details["listIsItemClickEnabled"] = addon->ResultsList->IsItemClickEnabled.ToString();
-            var renderedItemCount = addon->ResultsList->GetItemCount();
-            if (renderedItemCount <= index)
-            {
-                details["itemResultSelectStatus"] = "ResultRendererNotReady";
-                return false;
-            }
+        if (addon->ResultsList == null)
+        {
+            details["itemResultSelectStatus"] = "ResultsListUnavailable";
+            return false;
+        }
 
-            if (!IsResultListInteractionReady(
-                    addon->ResultsList->IsItemInteractionEnabled,
-                    addon->ResultsList->IsItemClickEnabled))
-            {
-                details["itemResultSelectStatus"] = "ResultInteractionDisabled";
-                return false;
-            }
+        details["listIsItemInteractionEnabled"] = addon->ResultsList->IsItemInteractionEnabled.ToString();
+        details["listIsItemClickEnabled"] = addon->ResultsList->IsItemClickEnabled.ToString();
+        var renderedItemCount = addon->ResultsList->GetItemCount();
+        if (renderedItemCount <= index)
+        {
+            details["itemResultSelectStatus"] = "ResultRendererNotReady";
+            return false;
+        }
 
-            // Nothing is armed yet, so waiting out the server cooldown here sends nothing and keeps correlation intact.
-            var spacingRemaining = browseRuntime.RequestSpacingRemaining;
-            if (spacingRemaining > TimeSpan.Zero)
-            {
-                details["itemResultSelectStatus"] = "RequestPacing";
-                details["requestSpacingRemainingMs"] =
-                    Math.Ceiling(spacingRemaining.TotalMilliseconds).ToString(CultureInfo.InvariantCulture);
-                return false;
-            }
+        if (!IsResultListInteractionReady(
+                addon->ResultsList->IsItemInteractionEnabled,
+                addon->ResultsList->IsItemClickEnabled))
+        {
+            details["itemResultSelectStatus"] = "ResultInteractionDisabled";
+            return false;
+        }
 
-            if (!browseRuntime.TryBegin(owner, itemId, out var armed))
-            {
-                blockedBrowse = armed;
-                details["itemResultSelectStatus"] = "BrowseOwnershipUnavailable";
-                details["browseOperationId"] = armed.OperationId;
-                details["browseOwner"] = armed.Owner?.ToString();
-                details["browsePhase"] = armed.Phase.ToString();
-                return false;
-            }
+        // Nothing is armed yet, so waiting out the server cooldown here sends nothing and keeps correlation intact.
+        var spacingRemaining = browseRuntime.RequestSpacingRemaining;
+        if (spacingRemaining > TimeSpan.Zero)
+        {
+            details["itemResultSelectStatus"] = "RequestPacing";
+            details["requestSpacingRemainingMs"] =
+                Math.Ceiling(spacingRemaining.TotalMilliseconds).ToString(CultureInfo.InvariantCulture);
+            return false;
+        }
 
-            if (!browseRuntime.TryClaimActivation(owner, itemId, out var claimed))
-            {
-                details["itemResultSelectStatus"] = "ActivationAlreadyClaimed";
-                details["browseOperationId"] = claimed.OperationId;
-                details["browsePhase"] = claimed.Phase.ToString();
-                return false;
-            }
+        if (!browseRuntime.TryBegin(owner, itemId, out var armed))
+        {
+            blockedBrowse = armed;
+            details["itemResultSelectStatus"] = "BrowseOwnershipUnavailable";
+            details["browseOperationId"] = armed.OperationId;
+            details["browseOwner"] = armed.Owner?.ToString();
+            details["browsePhase"] = armed.Phase.ToString();
+            return false;
+        }
 
+        if (!browseRuntime.TryClaimActivation(owner, itemId, out var claimed))
+        {
+            details["itemResultSelectStatus"] = "ActivationAlreadyClaimed";
             details["browseOperationId"] = claimed.OperationId;
-            details["browseOwner"] = owner.ToString();
-            details["listSelectedItemIndexBefore"] = addon->ResultsList->SelectedItemIndex.ToString(CultureInfo.InvariantCulture);
-            details["agentResultSelectedIndexBefore"] = agent->ResultSelectedIndex.ToString(CultureInfo.InvariantCulture);
+            details["browsePhase"] = claimed.Phase.ToString();
+            return false;
+        }
 
-            try
-            {
-                addon->ResultsList->SelectItem(index, true);
-                foreach (var activationEvent in GetResultActivationEventSequence())
-                    addon->ResultsList->DispatchItemEvent(index, ToAtkEventType(activationEvent));
-            }
-            catch (Exception exception)
-            {
-                browseRuntime.TryAbandon(
-                    owner,
-                    claimed.OperationId,
-                    $"Exact-item activation failed before RequestData acceptance: {exception.Message}",
-                    out var abandoned);
-                details["itemResultSelectStatus"] = "ActivationFailed";
-                details["activationException"] = exception.GetType().Name;
-                details["browsePhase"] = abandoned.Phase.ToString();
-                return true;
-            }
+        details["browseOperationId"] = claimed.OperationId;
+        details["browseOwner"] = owner.ToString();
+        details["listSelectedItemIndexBefore"] = addon->ResultsList->SelectedItemIndex.ToString(CultureInfo.InvariantCulture);
+        details["agentResultSelectedIndexBefore"] = agent->ResultSelectedIndex.ToString(CultureInfo.InvariantCulture);
 
-            details["itemOpenSource"] = "ResultListActivationSequence";
-            details["itemOpenEventSequence"] = string.Join(",", GetResultActivationEventSequence());
-            details["listSelectedItemIndexAfter"] = addon->ResultsList->SelectedItemIndex.ToString(CultureInfo.InvariantCulture);
-            details["agentResultSelectedIndexAfter"] = agent->ResultSelectedIndex.ToString(CultureInfo.InvariantCulture);
+        try
+        {
+            addon->ResultsList->SelectItem(index, true);
+            foreach (var activationEvent in GetResultActivationEventSequence())
+                addon->ResultsList->DispatchItemEvent(index, ToAtkEventType(activationEvent));
+        }
+        catch (Exception exception)
+        {
+            browseRuntime.TryAbandon(
+                owner,
+                claimed.OperationId,
+                $"Exact-item activation failed before RequestData acceptance: {exception.Message}",
+                out var abandoned);
+            details["itemResultSelectStatus"] = "ActivationFailed";
+            details["activationException"] = exception.GetType().Name;
+            details["browsePhase"] = abandoned.Phase.ToString();
             return true;
         }
 
-        details["itemResultSelectStatus"] = "ExactItemNotFound";
-        details["agentItemPreview"] = FormatAgentItemPreview(agent, itemCount);
-        return false;
+        details["itemOpenSource"] = "ResultListActivationSequence";
+        details["itemOpenEventSequence"] = string.Join(",", GetResultActivationEventSequence());
+        details["listSelectedItemIndexAfter"] = addon->ResultsList->SelectedItemIndex.ToString(CultureInfo.InvariantCulture);
+        details["agentResultSelectedIndexAfter"] = agent->ResultSelectedIndex.ToString(CultureInfo.InvariantCulture);
+        return true;
+    }
+
+    /// <summary>
+    /// A confirmed text search finished loading on the listing page without the exact item: terminal, never a resubmit
+    /// (the same text returns the same rows). Legacy-buffer results keep the old latched wait.
+    /// </summary>
+    private static bool TryBuildExactItemMissingResult(
+        MarketBoardAgentSearchResults results,
+        string searchText,
+        uint itemId,
+        IDictionary<string, string?> details,
+        out MarketBoardItemSearchResult missing)
+    {
+        missing = null!;
+        if (results.Source == MarketBoardAgentSearchResultSource.LegacyBuffer ||
+            !results.ListingPageLoaded ||
+            !results.IsListingFor(searchText) ||
+            results.Contains(itemId))
+        {
+            return false;
+        }
+
+        var preview = results.FormatPreview();
+        var previewText = preview.Length == 0 ? string.Empty : $" First ids: {preview}.";
+        if (results.HasMultiplePages)
+        {
+            details["itemResultSelectStatus"] = ExactItemNotOnCurrentPageStatus;
+            missing = new MarketBoardItemSearchResult
+            {
+                Status = ExactItemNotOnCurrentPageStatus,
+                Message =
+                    $"The market board search for \"{searchText}\" loaded {results.Count} result(s) on page " +
+                    $"{results.ListingCurrentPage} of {results.ListingPageCount} pages and item {itemId} is not on it; " +
+                    $"MarketMafioso does not flip item-search result pages.{previewText}",
+                Details = new Dictionary<string, string?>(details),
+            };
+            return true;
+        }
+
+        details["itemResultSelectStatus"] = ExactItemNotFoundStatus;
+        missing = new MarketBoardItemSearchResult
+        {
+            Status = ExactItemNotFoundStatus,
+            Message =
+                $"The market board search for \"{searchText}\" finished with {results.Count} result(s) and none is item {itemId}; " +
+                $"the name may not match the client's item name, or the item cannot be sold on the market board.{previewText}",
+            Details = new Dictionary<string, string?>(details),
+        };
+        return true;
     }
 
     private static bool IsOwnedBrowse(
@@ -783,9 +980,103 @@ public sealed class MarketBoardItemSearchDriver
 
     private void ClearSubmittedSearch()
     {
-        submittedSearchOwner = null;
-        submittedSearchItemId = 0;
+        submittedSearch = null;
     }
+
+    private static void AddRejectedSubmitDetails(
+        IDictionary<string, string?> details,
+        RejectedSubmitEpisode episode,
+        long nowMs)
+    {
+        details["rejectedSubmitCount"] = episode.Count.ToString(CultureInfo.InvariantCulture);
+        details["rejectedSubmitLimit"] = MaximumRejectedSearchSubmits.ToString(CultureInfo.InvariantCulture);
+        details["rejectedSubmitSpacingMs"] =
+            ((long)RejectedSearchSubmitSpacing.TotalMilliseconds).ToString(CultureInfo.InvariantCulture);
+        details["rejectedSubmitElapsedMs"] =
+            Math.Max(0, nowMs - episode.FirstRejectedAtMs).ToString(CultureInfo.InvariantCulture);
+    }
+
+    private RejectedSubmitEpisode RecordRejectedSubmit(
+        MarketBoardBrowseOwner owner,
+        uint itemId,
+        nint boardSession,
+        long dispatchedAtMs)
+    {
+        var recorded = rejectedSubmits is { } prior &&
+                       prior.Owner == owner &&
+                       prior.ItemId == itemId &&
+                       prior.BoardSession == boardSession
+            ? prior with { Count = prior.Count + 1, LastRejectedAtMs = dispatchedAtMs }
+            : new RejectedSubmitEpisode(owner, itemId, boardSession, 1, dispatchedAtMs, dispatchedAtMs);
+        rejectedSubmits = recorded;
+        return recorded;
+    }
+
+    private static void AddSubmissionDetails(
+        IDictionary<string, string?> details,
+        SubmittedSearch? submission,
+        long nowMs)
+    {
+        details["searchSubmissionState"] = submission is null
+            ? "None"
+            : submission.Confirmed ? "Confirmed" : "AwaitingSearchEvidence";
+        if (submission is null)
+            return;
+
+        details["searchSubmissionAgeMs"] =
+            Math.Max(0, nowMs - submission.DispatchedAtMs).ToString(CultureInfo.InvariantCulture);
+        details["searchSubmissionConfirmationWindowMs"] =
+            ((long)SearchSubmitConfirmationWindow.TotalMilliseconds).ToString(CultureInfo.InvariantCulture);
+    }
+
+    private MarketBoardItemSearchResult BuildRejectedSubmitCapResult(
+        RejectedSubmitEpisode episode,
+        string searchText,
+        uint itemId,
+        IDictionary<string, string?> details)
+    {
+        var elapsedSeconds = Math.Max(0, episode.LastRejectedAtMs - episode.FirstRejectedAtMs) / 1000d;
+        details["rejectedSubmitCapReached"] = true.ToString();
+        details.TryGetValue("agentSearchParam", out var searchParam);
+        details.TryGetValue("agentListingPageLoaded", out var listingPageLoaded);
+        details.TryGetValue("agentListingPageItemCount", out var listingPageItemCount);
+        var message =
+            $"The market board ignored {episode.Count} search submissions for {searchText} ({itemId}) over {elapsedSeconds:N1}s " +
+            $"(limit {MaximumRejectedSearchSubmits}, spaced {RejectedSearchSubmitSpacing.TotalSeconds:N0}s apart); within " +
+            $"{SearchSubmitConfirmationWindow.TotalSeconds:N0}s of each Enter neither the listing page (last searchParam " +
+            $"\"{searchParam}\", loaded {listingPageLoaded}, {listingPageItemCount} row(s)) nor the legacy search agent showed a " +
+            "search for that text, and no result window opened. Stopped resubmitting. The game may have changed the search UI.";
+        if (!episode.Reported)
+        {
+            rejectedSubmits = episode with { Reported = true };
+            warn?.Invoke($"[MarketMafioso] {message} Owner {episode.Owner}.");
+        }
+
+        return new MarketBoardItemSearchResult
+        {
+            Status = SearchSubmitFailedStatus,
+            Message = message,
+            Details = new Dictionary<string, string?>(details),
+        };
+    }
+
+    private sealed record SubmittedSearch(
+        MarketBoardBrowseOwner Owner,
+        uint ItemId,
+        nint BoardSession,
+        string SearchText,
+        long DispatchedAtMs,
+        MarketBoardAgentSearchResults Before,
+        bool Confirmed);
+
+    private sealed record RejectedSubmitEpisode(
+        MarketBoardBrowseOwner Owner,
+        uint ItemId,
+        nint BoardSession,
+        int Count,
+        long FirstRejectedAtMs,
+        long LastRejectedAtMs,
+        bool Reported = false);
 
     private static MarketBoardItemSearchResult BuildBrowseResult(
         string itemName,
@@ -846,53 +1137,17 @@ public sealed class MarketBoardItemSearchDriver
         };
     }
 
-    private static unsafe void AddAgentDetails(IDictionary<string, string?> details, AgentItemSearch* agent)
+    private static unsafe void AddAgentDetails(
+        IDictionary<string, string?> details,
+        AgentItemSearch* agent,
+        MarketBoardAgentSearchResults results)
     {
+        results.AddDetails(details, "agent");
         if (agent == null)
-        {
-            details["agentAvailable"] = false.ToString();
             return;
-        }
 
-        var itemCount = Math.Min((int)agent->ItemCount, 100);
-        details["agentAvailable"] = true.ToString();
-        details["agentItemCount"] = itemCount.ToString();
-        details["agentIsPartialSearching"] = agent->IsPartialSearching.ToString();
-        details["agentIsItemPushPending"] = agent->IsItemPushPending.ToString();
-        details["agentResultItemId"] = agent->ResultItemId.ToString();
-        details["agentResultSelectedIndex"] = agent->ResultSelectedIndex.ToString();
-        details["agentItemPreview"] = FormatAgentItemPreview(agent, itemCount);
-    }
-
-    private static unsafe bool AgentContainsItem(AgentItemSearch* agent, uint itemId)
-    {
-        if (agent == null)
-            return false;
-
-        var itemCount = Math.Min((int)agent->ItemCount, 100);
-        if (itemCount <= 0)
-            return false;
-
-        for (var index = 0; index < itemCount; index++)
-        {
-            if (agent->ItemBuffer[index] == itemId)
-                return true;
-        }
-
-        return false;
-    }
-
-    private static unsafe string FormatAgentItemPreview(AgentItemSearch* agent, int itemCount)
-    {
-        if (agent == null || itemCount <= 0)
-            return string.Empty;
-
-        var previewCount = Math.Min(itemCount, 8);
-        var values = new string[previewCount];
-        for (var index = 0; index < previewCount; index++)
-            values[index] = agent->ItemBuffer[index].ToString();
-
-        return string.Join(",", values);
+        details["agentResultItemId"] = agent->ResultItemId.ToString(CultureInfo.InvariantCulture);
+        details["agentResultSelectedIndex"] = agent->ResultSelectedIndex.ToString(CultureInfo.InvariantCulture);
     }
 
     private static unsafe string FormatNode(AtkResNode* node)
@@ -978,6 +1233,22 @@ public sealed record MarketBoardItemSearchResult
         string.Equals(Status, "ListingsReady", StringComparison.OrdinalIgnoreCase);
     public bool IsInProgress =>
         BrowseEvidence?.IsActive == true ||
-        Status is "MarketBoardNotOpen" or "ModeReset" or "StaleListingsClosed" or "SearchSent" or "SearchInputNotReady";
+        Status is "MarketBoardNotOpen" or "ModeReset" or "StaleListingsClosed" or "SearchSent" or "SearchInputNotReady" or
+            MarketBoardItemSearchDriver.SearchSubmitRetryPendingStatus;
+    /// <summary>
+    /// The driver stopped dispatching search input for this item because the game kept ignoring it; terminal until
+    /// the item, owner or board session changes.
+    /// </summary>
+    public bool SearchSubmitRejected =>
+        string.Equals(Status, MarketBoardItemSearchDriver.SearchSubmitFailedStatus, StringComparison.Ordinal);
+    /// <summary>
+    /// The confirmed text search finished loading without the exact item (or only on another result page); resubmitting
+    /// the same text returns the same rows.
+    /// </summary>
+    public bool ExactItemMissing =>
+        Status is MarketBoardItemSearchDriver.ExactItemNotFoundStatus or
+            MarketBoardItemSearchDriver.ExactItemNotOnCurrentPageStatus;
+    /// <summary>The driver ended this item search on its own, before any browse; the message says why.</summary>
+    public bool IsTerminalSearchFailure => SearchSubmitRejected || ExactItemMissing;
 }
 

@@ -125,17 +125,12 @@ public sealed class MarketBoardInputCaptureReader
 
     private static unsafe void AddAgentDetails(IDictionary<string, string?> details, AgentItemSearch* agent)
     {
-        details["agentItemSearchAvailable"] = (agent != null).ToString();
+        MarketBoardAgentSearchResults.Read(agent).AddDetails(details, "agentItemSearch");
         if (agent == null)
             return;
 
-        var itemCount = Math.Min((int)agent->ItemCount, 100);
-        details["agentItemSearchItemCount"] = itemCount.ToString(CultureInfo.InvariantCulture);
-        details["agentItemSearchIsPartialSearching"] = agent->IsPartialSearching.ToString();
-        details["agentItemSearchIsItemPushPending"] = agent->IsItemPushPending.ToString();
         details["agentItemSearchResultItemId"] = agent->ResultItemId.ToString(CultureInfo.InvariantCulture);
         details["agentItemSearchResultSelectedIndex"] = agent->ResultSelectedIndex.ToString(CultureInfo.InvariantCulture);
-        details["agentItemSearchItemPreview"] = FormatAgentItemPreview(agent, itemCount);
     }
 
     private static unsafe void AddStageDetails(IDictionary<string, string?> details)
@@ -168,19 +163,6 @@ public sealed class MarketBoardInputCaptureReader
                 CultureInfo.InvariantCulture,
                 $"{listing.ListingId}/{listing.ItemId}/{listing.UnitPrice}/{listing.Quantity}/{(listing.IsHqItem ? "HQ" : "NQ")}");
         }
-
-        return string.Join(",", values);
-    }
-
-    private static unsafe string FormatAgentItemPreview(AgentItemSearch* agent, int itemCount)
-    {
-        if (agent == null || itemCount <= 0)
-            return string.Empty;
-
-        var previewCount = Math.Min(itemCount, 8);
-        var values = new string[previewCount];
-        for (var index = 0; index < previewCount; index++)
-            values[index] = agent->ItemBuffer[index].ToString(CultureInfo.InvariantCulture);
 
         return string.Join(",", values);
     }
