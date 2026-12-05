@@ -1788,7 +1788,7 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
     {
         var disposition = ClassifyItemSearchResult(searchResult);
         var message = disposition == MarketAcquisitionRouteOperationDisposition.Failed &&
-                      !string.Equals(searchResult.Status, "SearchSubmitFailed", StringComparison.OrdinalIgnoreCase) &&
+                      !searchResult.IsTerminalSearchFailure &&
                       !ShouldPauseForExpiredMarketSession(searchResult) &&
                       !IsTransientServerRejection(searchResult)
             ? $"Market board item search returned unsupported terminal status {searchResult.Status}. {searchResult.Message}"
@@ -2263,8 +2263,9 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
             activeLine.ItemName,
             MarketBoardItemSearchIntent.RequireFreshBrowse,
             state.PurchaseRecoveryPreviousBrowseOperationId);
-        // A capped search-submit rejection is terminal; returning it as a pending read would re-poll it forever.
-        if (search.BrowseEvidence?.IsFailed == true || search.SearchSubmitRejected)
+        // A capped search-submit rejection or a finished search without the item is terminal; returning it as a pending
+        // read would re-poll it forever.
+        if (search.BrowseEvidence?.IsFailed == true || search.IsTerminalSearchFailure)
             throw new InvalidOperationException(search.Message);
         var recoveredRead = marketBoard.ReadCurrentListings(currentWorld);
         var recoveredPriceComplete = search.BrowseEvidence?.OperationId != state.PurchaseRecoveryPreviousBrowseOperationId &&
@@ -2976,7 +2977,7 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
             state.PurchaseRecoveryPreviousBrowseOperationId);
         if (search.ReadyForListings)
             return marketBoard.ReadCurrentListings(context.GetCurrentWorldName());
-        if (search.SearchSubmitRejected)
+        if (search.IsTerminalSearchFailure)
             throw new InvalidOperationException(search.Message);
 
         var browse = search.BrowseEvidence;
