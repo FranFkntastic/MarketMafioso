@@ -317,6 +317,8 @@ public sealed partial class CrossRegionAcquisitionCoordinator
             session.HaulDelivered = true;
             if (session.ShopperCounted is { State: CrossRegionCollectionState.Shipping } shopperCounted)
                 shopperCounted.State = CrossRegionCollectionState.Completed;
+            // Folded pickups reached the primary with the haul; CurrentCollection skips them from here on.
+            SettleFoldedPickups();
         }
         session.DeliverySummary ??= summary;
         // Collections are final-cycle work; an intermediate cycle goes straight to its stow.
@@ -1444,6 +1446,7 @@ public sealed partial class CrossRegionAcquisitionCoordinator
         session.HaulManifest = [];
         session.HaulDirect = null;
         session.HaulMultiDropoff = null;
+        session.HaulExtraPickups = null;
         session.HaulDelivered = false;
         session.DeliverySummary = null;
         session.Stow = null;

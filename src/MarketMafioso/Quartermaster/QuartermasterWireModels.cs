@@ -550,15 +550,21 @@ public sealed record QuartermasterCourierStatus(
     QuartermasterCourierBridge? Bridge,
     ImmutableArray<QuartermasterCourierRosterEntry> Roster,
     QuartermasterCourierRun? Run,
-    bool SupportsMultiDropoff = false);
+    bool SupportsMultiDropoff = false,
+    bool SupportsExtraPickups = false);
 
-/// <summary>RetainerId (courierTransferToRetainer.v1): deposit these units into that retainer of the destination; null keeps them in its bags.</summary>
+/// <summary>
+/// RetainerId (courierTransferToRetainer.v1): deposit these units into that retainer of the destination; null keeps them in its bags.
+/// FromRetainers (extra pickups only): the source holds these units in its retainers, so Quartermaster retrieves them
+/// before the hand-off; false takes them from the source's bags.
+/// </summary>
 public sealed record QuartermasterCourierItem(
     uint ItemId,
     string ItemName,
     bool IsHq,
     int Quantity,
-    ulong? RetainerId = null);
+    ulong? RetainerId = null,
+    bool FromRetainers = false);
 
 public sealed record QuartermasterCourierTransferRequest(
     string RequestId,
@@ -569,7 +575,8 @@ public sealed record QuartermasterCourierTransferRequest(
     bool ReturnOwner,
     bool ReturnDestinationHome,
     bool ReturnCarrier,
-    IReadOnlyList<QuartermasterCourierTransferDelivery>? ExtraDeliveries = null);
+    IReadOnlyList<QuartermasterCourierTransferDelivery>? ExtraDeliveries = null,
+    IReadOnlyList<QuartermasterCourierTransferPickup>? ExtraPickups = null);
 
 /// <summary>
 /// One more drop-off of a single-pickup courier transfer (multi-dropoff): the same destination and items as the
@@ -578,6 +585,16 @@ public sealed record QuartermasterCourierTransferRequest(
 public sealed record QuartermasterCourierTransferDelivery(
     QuartermasterCourierCharacter Destination,
     ImmutableArray<QuartermasterCourierItem> Items);
+
+/// <summary>
+/// One more pickup of a courier transfer (extra pickups): the carrier collects these items from another roster
+/// character on the way and delivers them to the request's own destination. Sent only when Quartermaster reports
+/// SupportsExtraPickups. SourceRetainerIds limits retainer-held items to those retainers; null allows any.
+/// </summary>
+public sealed record QuartermasterCourierTransferPickup(
+    QuartermasterCourierCharacter Source,
+    ImmutableArray<QuartermasterCourierItem> Items,
+    IReadOnlyList<ulong>? SourceRetainerIds = null);
 
 public static class QuartermasterCourierAckStatuses
 {
@@ -632,6 +649,8 @@ internal sealed class QuartermasterCourierStatusWire
     public QuartermasterCourierRunWire? Run { get; init; }
     /// <summary>Absent from Quartermaster builds without multi-dropoff transfers.</summary>
     public bool? SupportsMultiDropoff { get; init; }
+    /// <summary>Absent from Quartermaster builds without extra pickups on a courier transfer.</summary>
+    public bool? SupportsExtraPickups { get; init; }
 }
 
 internal sealed class QuartermasterCourierLoggedInWire
@@ -740,6 +759,9 @@ internal sealed class QuartermasterCourierItemWire
     // Omitted when null, so a bag-only request is the payload (and request hash) it always was.
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ulong? RetainerId { get; init; }
+    // Omitted when false, so a request without extra pickups is the payload (and request hash) it always was.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool FromRetainers { get; init; }
 }
 
 internal sealed class QuartermasterCourierTransferRequestWire
@@ -757,6 +779,17 @@ internal sealed class QuartermasterCourierTransferRequestWire
     // Omitted when null, so a single-destination request is the payload (and request hash) it always was.
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<QuartermasterCourierTransferDeliveryWire>? ExtraDeliveries { get; init; }
+    // Omitted when null, so a request without extra pickups is the payload (and request hash) it always was.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<QuartermasterCourierTransferPickupWire>? ExtraPickups { get; init; }
+}
+
+internal sealed class QuartermasterCourierTransferPickupWire
+{
+    public QuartermasterCourierCharacterWire Source { get; init; } = new();
+    public List<QuartermasterCourierItemWire> Items { get; init; } = [];
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<ulong>? SourceRetainerIds { get; init; }
 }
 
 internal sealed class QuartermasterCourierTransferDeliveryWire
