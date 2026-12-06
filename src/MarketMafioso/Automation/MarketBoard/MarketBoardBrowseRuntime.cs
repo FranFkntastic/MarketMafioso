@@ -94,14 +94,6 @@ public interface IMarketBoardBrowseRuntime
     /// </summary>
     TimeSpan RequestSpacingRemaining => TimeSpan.Zero;
 
-    /// <summary>
-    /// Counts a non-RequestData market-board server request (the 7.58 item-name text search) toward the same cooldown,
-    /// so the next browse is spaced from it.
-    /// </summary>
-    void RecordServerRequest()
-    {
-    }
-
     bool TryBegin(
         MarketBoardBrowseOwner owner,
         uint itemId,
@@ -262,13 +254,6 @@ internal sealed class MarketBoardBrowseOperationGate
             var remaining = minimumSpacing - (getUtcNow() - last);
             return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
         }
-    }
-
-    /// <summary>A server request that does not pass through RequestData (the 7.58 text search) still starts the cooldown.</summary>
-    public void RecordServerRequest()
-    {
-        lock (sync)
-            lastRequestAtUtc = getUtcNow();
     }
 
     public bool TryBegin(

@@ -447,7 +447,6 @@ public sealed class MarketBoardItemSearchDriver
             };
         }
 
-        browseRuntime.RecordServerRequest();
         if (submitPacingSinceMs is { } pacedSince)
             details["searchSubmitPacingWaitMs"] = (nowMs - pacedSince).ToString(CultureInfo.InvariantCulture);
         submitPacingSinceMs = null;
