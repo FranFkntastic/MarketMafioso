@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using Dalamud.Plugin.Services;
+using Dalamud.Utility;
 using ECommons.Automation.UIInput;
 using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Client.UI.Agent;
@@ -29,6 +30,21 @@ public sealed class MarketBoardItemSearchDriver
     internal static readonly TimeSpan SearchSubmitConfirmationWindow = TimeSpan.FromSeconds(2);
     internal const string ExactItemNotFoundStatus = "ExactItemNotFound";
     internal const string ExactItemNotOnCurrentPageStatus = "ExactItemNotOnCurrentPage";
+    // Since 7.58 the text search is a server request under the market-board cooldown. A throttled search ("Please wait
+    // and try your search again.") loads the listing page for the submitted text with zero rows, or never finishes
+    // streaming. Both are transient: wait out a growing backoff and resubmit, up to a fixed number of retries.
+    internal const int MaximumThrottledSearchRetries = 3;
+    internal static readonly TimeSpan ThrottledSearchRetryBackoff = TimeSpan.FromMilliseconds(2500);
+    internal static readonly TimeSpan ThrottledSearchRetryBackoffStep = TimeSpan.FromSeconds(1);
+    // A confirmed search whose listing page stays unloaded without a new row for this long never finishes on its own.
+    internal static readonly TimeSpan ListingStreamStallWindow = TimeSpan.FromSeconds(5);
+    // A confirmed submission that has neither armed a browse nor ended in a verdict by now is a stale latch.
+    internal static readonly TimeSpan SubmittedSearchExpiry = TimeSpan.FromSeconds(15);
+    internal const string SearchServerThrottledStatus = "SearchServerThrottled";
+    internal const string SearchThrottleRetryPendingStatus = "SearchThrottleRetryPending";
+    internal const string ThrottleReasonEmptyResponse = "EmptyResponse";
+    internal const string ThrottleReasonStreamingStalled = "StreamingStalled";
+    internal const string ThrottleReasonSubmissionExpired = "SubmissionExpired";
 
     private readonly IGameGui gameGui;
     private readonly IMarketBoardBrowseRuntime browseRuntime;
@@ -37,6 +53,11 @@ public sealed class MarketBoardItemSearchDriver
     private string? lastReturnedTerminalOperationId;
     private SubmittedSearch? submittedSearch;
     private RejectedSubmitEpisode? rejectedSubmits;
+    private ThrottledSearchEpisode? throttledSearches;
+    // Submissions and retry budgets belong to one caller operation (a route's item-search operation id); a different
+    // scope, such as a recovered or new route, never inherits them.
+    private string? activeSearchScope;
+    private long? submitPacingSinceMs;
 
     public MarketBoardItemSearchDriver(
         IGameGui gameGui,
@@ -55,13 +76,23 @@ public sealed class MarketBoardItemSearchDriver
         string? itemName,
         MarketBoardBrowseOwner owner = MarketBoardBrowseOwner.MarketAcquisition,
         MarketBoardItemSearchIntent intent = MarketBoardItemSearchIntent.PresentOrBrowse,
-        string? previousOperationId = null)
+        string? previousOperationId = null,
+        string? searchScope = null)
     {
         if (itemId == 0)
             throw new InvalidOperationException("Item id is required before searching the market board.");
 
         if (string.IsNullOrWhiteSpace(itemName))
             throw new InvalidOperationException($"Item name is required before searching the market board for item {itemId}.");
+
+        if (!string.Equals(activeSearchScope, searchScope, StringComparison.Ordinal))
+        {
+            ClearSubmittedSearch();
+            rejectedSubmits = null;
+            throttledSearches = null;
+            submitPacingSinceMs = null;
+            activeSearchScope = searchScope;
+        }
 
         if (!browseRuntime.IsAvailable)
         {
@@ -201,11 +232,41 @@ public sealed class MarketBoardItemSearchDriver
         if (submittedSearch is { Confirmed: false } unconfirmed &&
             ShowsSubmittedSearch(results, searchText, unconfirmed.Before))
         {
-            submittedSearch = unconfirmed with { Confirmed = true };
+            submittedSearch = unconfirmed with
+            {
+                Confirmed = true,
+                ProgressAtMs = nowMs,
+                ProgressCount = results.ListingPageItemCount,
+            };
             rejectedSubmits = null;
+        }
+        else if (submittedSearch is { Confirmed: true } streaming &&
+                 streaming.ProgressCount != results.ListingPageItemCount)
+        {
+            submittedSearch = streaming with { ProgressAtMs = nowMs, ProgressCount = results.ListingPageItemCount };
         }
 
         AddSubmissionDetails(details, submittedSearch, nowMs);
+
+        if (throttledSearches is { } staleThrottle &&
+            (staleThrottle.Owner != owner ||
+             staleThrottle.ItemId != itemId ||
+             nowMs - staleThrottle.LastThrottledAtMs >= (long)RejectedSearchSubmitEpisodeExpiry.TotalMilliseconds))
+        {
+            throttledSearches = null;
+        }
+
+        if (ClassifyThrottledSubmission(submittedSearch, results, searchText, nowMs) is { } throttleReason)
+        {
+            // The server answered (or failed to finish) this search without usable rows; it is not a verdict on the item.
+            ClearSubmittedSearch();
+            var throttled = RecordThrottledSearch(owner, itemId, throttleReason, nowMs);
+            details["searchThrottleReason"] = throttleReason;
+            details["itemSearchVisibleText"] = ReadVisibleAddonText(&addon->AtkUnitBase, searchText);
+            AddThrottleDetails(details, throttled, nowMs);
+            if (throttled.Count > MaximumThrottledSearchRetries)
+                return BuildThrottleCapResult(throttled, searchText, itemId, details);
+        }
 
         // Streaming only counts once we dispatched this search ourselves: a listing page left unloaded for the same
         // text by an earlier session must not hold the driver in a wait it never started.
@@ -232,6 +293,7 @@ public sealed class MarketBoardItemSearchDriver
         {
             ClearSubmittedSearch();
             rejectedSubmits = null;
+            throttledSearches = null;
             var browse = browseRuntime.Snapshot;
             return BuildBrowseResult(searchText, browse, details);
         }
@@ -330,6 +392,47 @@ public sealed class MarketBoardItemSearchDriver
             }
         }
 
+        if (throttledSearches is { } throttle)
+        {
+            AddThrottleDetails(details, throttle, nowMs);
+            if (throttle.Count > MaximumThrottledSearchRetries)
+                return BuildThrottleCapResult(throttle, searchText, itemId, details);
+
+            var backoffRemainingMs = throttle.LastThrottledAtMs + (long)GetThrottleBackoff(throttle.Count).TotalMilliseconds - nowMs;
+            if (backoffRemainingMs > 0)
+            {
+                details["searchThrottleBackoffRemainingMs"] = backoffRemainingMs.ToString(CultureInfo.InvariantCulture);
+                return new MarketBoardItemSearchResult
+                {
+                    Status = SearchThrottleRetryPendingStatus,
+                    Message =
+                        $"The market board returned no usable results for {searchText} ({itemId}) ({throttle.LastReason}, " +
+                        $"likely its \"Please wait and try your search again\" throttle); retry {throttle.Count}/" +
+                        $"{MaximumThrottledSearchRetries} in {backoffRemainingMs / 1000d:N1}s.",
+                    Details = details,
+                };
+            }
+        }
+
+        // The 7.58 text search is a server request: keep it out of the cooldown window of the previous request.
+        var submitSpacingRemaining = browseRuntime.RequestSpacingRemaining;
+        if (submitSpacingRemaining > TimeSpan.Zero)
+        {
+            submitPacingSinceMs ??= nowMs;
+            var remainingMs = Math.Ceiling(submitSpacingRemaining.TotalMilliseconds).ToString(CultureInfo.InvariantCulture);
+            details["searchSubmitStatus"] = "RequestPacing";
+            details["requestSpacingRemainingMs"] = remainingMs;
+            details["searchSubmitPacingWaitMs"] = (nowMs - submitPacingSinceMs.Value).ToString(CultureInfo.InvariantCulture);
+            return new MarketBoardItemSearchResult
+            {
+                Status = "SearchSent",
+                Message =
+                    $"Spacing the {searchText} ({itemId}) item search {remainingMs}ms after the previous market-board request " +
+                    "to stay under the server cooldown.",
+                Details = details,
+            };
+        }
+
         if (!TrySubmitSearchWithTextInputEnter(addon, agent, itemId, searchText, details, out var beforeSubmit, out var confirmedAtDispatch))
         {
             // Only pre-dispatch refusals land here (TextInputUnavailable, TextInputCallbackUnavailable): no text or
@@ -344,7 +447,15 @@ public sealed class MarketBoardItemSearchDriver
             };
         }
 
-        submittedSearch = new SubmittedSearch(owner, itemId, boardSession, searchText, nowMs, beforeSubmit, confirmedAtDispatch);
+        browseRuntime.RecordServerRequest();
+        if (submitPacingSinceMs is { } pacedSince)
+            details["searchSubmitPacingWaitMs"] = (nowMs - pacedSince).ToString(CultureInfo.InvariantCulture);
+        submitPacingSinceMs = null;
+        submittedSearch = new SubmittedSearch(owner, itemId, boardSession, searchText, nowMs, beforeSubmit, confirmedAtDispatch)
+        {
+            ProgressAtMs = nowMs,
+            ProgressCount = beforeSubmit.ListingPageItemCount,
+        };
         if (confirmedAtDispatch)
             rejectedSubmits = null;
         details["partialSearchAfter"] = addon->PartialMatch.ToString();
@@ -933,8 +1044,10 @@ public sealed class MarketBoardItemSearchDriver
         out MarketBoardItemSearchResult missing)
     {
         missing = null!;
+        // Zero rows is the server throttle's answer, handled as a transient retry before this point.
         if (results.Source == MarketBoardAgentSearchResultSource.LegacyBuffer ||
             !results.ListingPageLoaded ||
+            results.ListingPageItemCount == 0 ||
             !results.IsListingFor(searchText) ||
             results.Contains(itemId))
         {
@@ -1067,7 +1180,150 @@ public sealed class MarketBoardItemSearchDriver
         string SearchText,
         long DispatchedAtMs,
         MarketBoardAgentSearchResults Before,
-        bool Confirmed);
+        bool Confirmed)
+    {
+        // Last time the listing page gained a row (or the submit was confirmed), for the streaming-stall window.
+        public long ProgressAtMs { get; init; }
+        public int ProgressCount { get; init; }
+    }
+
+    private sealed record ThrottledSearchEpisode(
+        MarketBoardBrowseOwner Owner,
+        uint ItemId,
+        int Count,
+        long FirstThrottledAtMs,
+        long LastThrottledAtMs,
+        string LastReason,
+        bool Reported = false);
+
+    private static bool IsEmptyListingFor(MarketBoardAgentSearchResults results, string searchText) =>
+        results.IsListingFor(searchText) && results.ListingPageLoaded && results.ListingPageItemCount == 0;
+
+    /// <summary>
+    /// Why the dispatched search has to be resent: it loaded with zero rows (the throttle answer, also when the
+    /// 1->0->1 loaded flip fell between polls), its listing stopped streaming, or the latch outlived every window.
+    /// </summary>
+    private static string? ClassifyThrottledSubmission(
+        SubmittedSearch? submission,
+        MarketBoardAgentSearchResults results,
+        string searchText,
+        long nowMs)
+    {
+        if (submission is null)
+            return null;
+
+        if (!submission.Confirmed)
+        {
+            return nowMs - submission.DispatchedAtMs >= (long)SearchSubmitConfirmationWindow.TotalMilliseconds &&
+                   IsEmptyListingFor(results, searchText)
+                ? ThrottleReasonEmptyResponse
+                : null;
+        }
+
+        if (IsEmptyListingFor(results, searchText))
+            return ThrottleReasonEmptyResponse;
+
+        if (results.IsStreamingFor(searchText) &&
+            nowMs - submission.ProgressAtMs >= (long)ListingStreamStallWindow.TotalMilliseconds)
+        {
+            return ThrottleReasonStreamingStalled;
+        }
+
+        return nowMs - submission.DispatchedAtMs >= (long)SubmittedSearchExpiry.TotalMilliseconds
+            ? ThrottleReasonSubmissionExpired
+            : null;
+    }
+
+    private static TimeSpan GetThrottleBackoff(int throttledCount) =>
+        ThrottledSearchRetryBackoff + ThrottledSearchRetryBackoffStep * Math.Max(0, throttledCount - 1);
+
+    private ThrottledSearchEpisode RecordThrottledSearch(
+        MarketBoardBrowseOwner owner,
+        uint itemId,
+        string reason,
+        long nowMs)
+    {
+        var recorded = throttledSearches is { } prior && prior.Owner == owner && prior.ItemId == itemId
+            ? prior with { Count = prior.Count + 1, LastThrottledAtMs = nowMs, LastReason = reason }
+            : new ThrottledSearchEpisode(owner, itemId, 1, nowMs, nowMs, reason);
+        throttledSearches = recorded;
+        return recorded;
+    }
+
+    private static void AddThrottleDetails(
+        IDictionary<string, string?> details,
+        ThrottledSearchEpisode episode,
+        long nowMs)
+    {
+        details["searchThrottleCount"] = episode.Count.ToString(CultureInfo.InvariantCulture);
+        details["searchThrottleRetryLimit"] = MaximumThrottledSearchRetries.ToString(CultureInfo.InvariantCulture);
+        details["searchThrottleLastReason"] = episode.LastReason;
+        details["searchThrottleBackoffMs"] =
+            ((long)GetThrottleBackoff(episode.Count).TotalMilliseconds).ToString(CultureInfo.InvariantCulture);
+        details["searchThrottleElapsedMs"] =
+            Math.Max(0, nowMs - episode.FirstThrottledAtMs).ToString(CultureInfo.InvariantCulture);
+    }
+
+    private MarketBoardItemSearchResult BuildThrottleCapResult(
+        ThrottledSearchEpisode episode,
+        string searchText,
+        uint itemId,
+        IDictionary<string, string?> details)
+    {
+        var elapsedSeconds = Math.Max(0, episode.LastThrottledAtMs - episode.FirstThrottledAtMs) / 1000d;
+        details["searchThrottleCapReached"] = true.ToString();
+        details.TryGetValue("itemSearchVisibleText", out var visibleText);
+        var shownText = string.IsNullOrWhiteSpace(visibleText) ? string.Empty : $" Window text: \"{visibleText}\".";
+        var message =
+            $"The market board kept answering the {searchText} ({itemId}) item search without usable results: " +
+            $"{episode.Count} search(es) over {elapsedSeconds:N1}s ended {episode.LastReason} (zero rows or a listing that " +
+            $"stopped loading), the server's \"Please wait and try your search again\" throttle. Gave up after " +
+            $"{MaximumThrottledSearchRetries} spaced retries; requests are paced " +
+            $"{MarketBoardBrowseTimeoutPolicy.MinimumRequestSpacing.TotalMilliseconds:N0}ms apart.{shownText}";
+        if (!episode.Reported)
+        {
+            throttledSearches = episode with { Reported = true };
+            warn?.Invoke($"[MarketMafioso] {message} Owner {episode.Owner}.");
+        }
+
+        return new MarketBoardItemSearchResult
+        {
+            Status = SearchServerThrottledStatus,
+            Message = message,
+            Details = new Dictionary<string, string?>(details),
+        };
+    }
+
+    /// <summary>
+    /// Visible top-level text of the item-search window (the throttle notice shows there), for diagnostics only; no
+    /// logic depends on its wording.
+    /// </summary>
+    private static unsafe string? ReadVisibleAddonText(AtkUnitBase* addon, string searchText)
+    {
+        if (addon == null || addon->UldManager.NodeList == null)
+            return null;
+
+        var texts = new List<string>();
+        for (var index = 0; index < addon->UldManager.NodeListCount && texts.Count < 12; index++)
+        {
+            var node = addon->UldManager.NodeList[index];
+            if (node == null || node->Type != NodeType.Text || !node->IsVisible())
+                continue;
+
+            var text = ((AtkTextNode*)node)->NodeText.ExtractText().Trim();
+            if (text.Length == 0 ||
+                string.Equals(text, searchText, StringComparison.OrdinalIgnoreCase) ||
+                texts.Contains(text))
+            {
+                continue;
+            }
+
+            texts.Add(text);
+        }
+
+        var joined = string.Join(" | ", texts);
+        return joined.Length <= 400 ? joined : joined[..400];
+    }
 
     private sealed record RejectedSubmitEpisode(
         MarketBoardBrowseOwner Owner,
@@ -1234,7 +1490,8 @@ public sealed record MarketBoardItemSearchResult
     public bool IsInProgress =>
         BrowseEvidence?.IsActive == true ||
         Status is "MarketBoardNotOpen" or "ModeReset" or "StaleListingsClosed" or "SearchSent" or "SearchInputNotReady" or
-            MarketBoardItemSearchDriver.SearchSubmitRetryPendingStatus;
+            MarketBoardItemSearchDriver.SearchSubmitRetryPendingStatus or
+            MarketBoardItemSearchDriver.SearchThrottleRetryPendingStatus;
     /// <summary>
     /// The driver stopped dispatching search input for this item because the game kept ignoring it; terminal until
     /// the item, owner or board session changes.
@@ -1248,7 +1505,13 @@ public sealed record MarketBoardItemSearchResult
     public bool ExactItemMissing =>
         Status is MarketBoardItemSearchDriver.ExactItemNotFoundStatus or
             MarketBoardItemSearchDriver.ExactItemNotOnCurrentPageStatus;
+    /// <summary>
+    /// The market board kept answering this item search with no usable rows (its request throttle) through every
+    /// spaced retry.
+    /// </summary>
+    public bool SearchServerThrottled =>
+        string.Equals(Status, MarketBoardItemSearchDriver.SearchServerThrottledStatus, StringComparison.Ordinal);
     /// <summary>The driver ended this item search on its own, before any browse; the message says why.</summary>
-    public bool IsTerminalSearchFailure => SearchSubmitRejected || ExactItemMissing;
+    public bool IsTerminalSearchFailure => SearchSubmitRejected || ExactItemMissing || SearchServerThrottled;
 }
 

@@ -96,7 +96,8 @@ public interface IMarketAcquisitionMarketBoardIo
         uint itemId,
         string? itemName,
         MarketBoardItemSearchIntent intent = MarketBoardItemSearchIntent.PresentOrBrowse,
-        string? previousOperationId = null);
+        string? previousOperationId = null,
+        string? searchScope = null);
     MarketBoardReadResult ReadCurrentListings(string currentWorld);
     MarketBoardInputCapture CaptureInputState();
     void AbandonBrowse(string reason);
