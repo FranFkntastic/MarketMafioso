@@ -1576,7 +1576,8 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
                 retainedRecoveryBrowseOperationId == null
                     ? MarketBoardItemSearchIntent.PresentOrBrowse
                     : MarketBoardItemSearchIntent.RequireFreshBrowse,
-                retainedRecoveryBrowseOperationId);
+                retainedRecoveryBrowseOperationId,
+                searchScope: operation.OperationId);
             if (searchResult.BrowseEvidence is { Owner: MarketBoardBrowseOwner.MarketAcquisition } recoveredBrowse &&
                 recoveredBrowse.ItemId == activeLine.ItemId &&
                 recoveredBrowse.OperationId != retainedRecoveryBrowseOperationId)
@@ -2262,7 +2263,8 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
             activeLine.ItemId,
             activeLine.ItemName,
             MarketBoardItemSearchIntent.RequireFreshBrowse,
-            state.PurchaseRecoveryPreviousBrowseOperationId);
+            state.PurchaseRecoveryPreviousBrowseOperationId,
+            GetListingRefreshSearchScope());
         // A capped search-submit rejection or a finished search without the item is terminal; returning it as a pending
         // read would re-poll it forever.
         if (search.BrowseEvidence?.IsFailed == true || search.IsTerminalSearchFailure)
@@ -2957,6 +2959,11 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
         state.NextRouteMonitorUtc = clock.UtcNow.Add(ActiveStepInterval);
     }
 
+    // A listing refresh replaces one specific browse in this route run; its search submissions and retry budgets must
+    // not carry into another run or another refresh.
+    private string GetListingRefreshSearchScope() =>
+        $"{state.ProgressNonce}:listing-refresh:{state.PurchaseRecoveryPreviousBrowseOperationId ?? "none"}";
+
     private void ClearMarketBoardAutomationState()
     {
         listingReadAccumulator.Clear();
@@ -2974,7 +2981,8 @@ public sealed class MarketAcquisitionRouteEngine : IDisposable
             candidate.ItemId,
             itemName,
             MarketBoardItemSearchIntent.RequireFreshBrowse,
-            state.PurchaseRecoveryPreviousBrowseOperationId);
+            state.PurchaseRecoveryPreviousBrowseOperationId,
+            GetListingRefreshSearchScope());
         if (search.ReadyForListings)
             return marketBoard.ReadCurrentListings(context.GetCurrentWorldName());
         if (search.IsTerminalSearchFailure)

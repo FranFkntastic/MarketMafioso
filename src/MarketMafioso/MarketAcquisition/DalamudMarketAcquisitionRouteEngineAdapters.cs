@@ -148,8 +148,9 @@ public sealed class DalamudMarketAcquisitionMarketBoardIo : IMarketAcquisitionMa
         uint itemId,
         string? itemName,
         MarketBoardItemSearchIntent intent = MarketBoardItemSearchIntent.PresentOrBrowse,
-        string? previousOperationId = null) =>
-        searchDriver.Search(itemId, itemName, MarketBoardBrowseOwner.MarketAcquisition, intent, previousOperationId);
+        string? previousOperationId = null,
+        string? searchScope = null) =>
+        searchDriver.Search(itemId, itemName, MarketBoardBrowseOwner.MarketAcquisition, intent, previousOperationId, searchScope);
     public MarketBoardReadResult ReadCurrentListings(string currentWorld) => listingReader.ReadCurrentListings(currentWorld);
     public MarketBoardInputCapture CaptureInputState() => inputCaptureReader.Capture();
     public void AbandonBrowse(string reason)

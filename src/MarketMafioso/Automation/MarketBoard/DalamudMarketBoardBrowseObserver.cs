@@ -123,6 +123,7 @@ internal sealed unsafe class DalamudMarketBoardBrowseObserver : IHeadlessMarketB
     public TimeSpan RequestSpacingRemaining =>
         gate.GetRequestSpacingRemaining(MarketBoardBrowseTimeoutPolicy.MinimumRequestSpacing);
 
+
     public bool TryBegin(
         MarketBoardBrowseOwner owner,
         uint itemId,
