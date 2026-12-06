@@ -1127,6 +1127,13 @@ public sealed partial class CrossRegionAcquisitionCoordinator
             if (WaitForQuartermasterRetry(leg, run, now))
                 return;
             settlingFailure = null;
+            // A haul refused for its pickups moved nothing: it goes again without them once.
+            if (string.Equals(run.State, "Refused", StringComparison.OrdinalIgnoreCase) && run.CustodyUnits == 0 && run.CustodyGil == 0 &&
+                ShouldDropHaulExtraPickups(leg, run.Code))
+            {
+                DropHaulExtraPickups(run.Code!, run.Detail ?? "no detail");
+                return;
+            }
             // A run refused for its destination moved nothing: a direct delivery falls back to the primary once.
             if (string.Equals(run.State, "Refused", StringComparison.OrdinalIgnoreCase) && HasDirectPlan(leg) &&
                 IsDestinationRefusal(run.Code) && run.CustodyUnits == 0 && run.CustodyGil == 0)
@@ -1478,10 +1485,13 @@ public sealed partial class CrossRegionAcquisitionCoordinator
         session.HaulManifest = manifest.ToList();
         session.HaulDirect = DirectRouteFor(manifest, [], shopper, "The return haul", allowMultiDropoff: true, out var multiDropoff);
         session.HaulMultiDropoff = multiDropoff;
+        // I5: counted stock of other characters is folded only into the final cycle's haul.
+        session.HaulExtraPickups = session.IsIntermediateCycle ? null : PlanHaulExtraPickups();
         submitFailingSinceUtc = null;
+        var pickingUp = HasHaulExtraPickups ? $", picking up {ExtraPickupsText()} on the way" : string.Empty;
         SetPhase(CrossRegionAcquisitionPhase.HaulingToPrimary, session.HaulMultiDropoff is { } multi
-            ? $"Hauling {manifest.Sum(line => (long)line.Quantity):N0} item(s) in one trip: {MultiDropoffText(multi)}."
-            : $"Hauling {manifest.Sum(line => (long)line.Quantity):N0} item(s) {(session.HaulDirect is null ? "back" : "straight")} to {DestinationOf(CourierLeg.Haul).Label}.");
+            ? $"Hauling {manifest.Sum(line => (long)line.Quantity):N0} item(s) in one trip: {MultiDropoffText(multi)}{pickingUp}."
+            : $"Hauling {manifest.Sum(line => (long)line.Quantity):N0} item(s) {(session.HaulDirect is null ? "back" : "straight")} to {DestinationOf(CourierLeg.Haul).Label}{pickingUp}.");
         SubmitCourier(CourierLeg.Haul);
     }
 
@@ -1574,6 +1584,9 @@ public sealed partial class CrossRegionAcquisitionCoordinator
                 collection.Direct is { } collectDirect ? ToCourierItems(collectDirect) : ToCourierItems(collection.Manifest),
                 ReturnOwner: false, ReturnDestinationHome: true, ReturnCarrier: true),
         };
+        // The haul's extra pickups come from the persisted session alone, so a replay sends the identical request.
+        if (leg == CourierLeg.Haul)
+            request = WithHaulPickups(request);
         if (!courier.TrySubmitCourierTransfer(request, out var ack, out var error))
         {
             // Nothing submitted (Quartermaster reloading, IPC not ready) or acceptance unknown: either way the same
@@ -1644,6 +1657,12 @@ public sealed partial class CrossRegionAcquisitionCoordinator
             if (ack.ErrorCode == CodeCourierAlreadyRunning && WaitForOpenForward(requestId))
                 return;
             forwardBusySinceUtc = null;
+            if (ShouldDropHaulExtraPickups(leg, ack.ErrorCode))
+            {
+                // Refused before anything moved, for a pickup (or the primary they would fill): the haul goes without them once.
+                DropHaulExtraPickups(ack.ErrorCode!, ack.Message ?? ack.ErrorCode!);
+                return;
+            }
             if (HasDirectPlan(leg) && IsDestinationRefusal(ack.ErrorCode))
             {
                 // The planner refused the destination before anything moved: the same goods go to the primary once.
@@ -1669,9 +1688,10 @@ public sealed partial class CrossRegionAcquisitionCoordinator
         session.LastMessage = leg switch
         {
             CourierLeg.Fund => $"Courier accepted the {session.FundGil:N0} gil transfer to {session.Shopper.Label}.",
-            CourierLeg.Haul => session.HaulMultiDropoff is { } multi
-                ? $"Courier accepted the return haul to {JoinAnd((multi.PrimaryItems.Count > 0 ? [session.Primary.Label] : Array.Empty<string>()).Concat(multi.Deliveries.Select(route => route.Destination.Label)))}."
-                : $"Courier accepted the return haul to {DestinationOf(leg).Label}.",
+            CourierLeg.Haul => (session.HaulMultiDropoff is { } multi
+                ? $"Courier accepted the return haul to {JoinAnd((multi.PrimaryItems.Count > 0 ? [session.Primary.Label] : Array.Empty<string>()).Concat(multi.Deliveries.Select(route => route.Destination.Label)))}"
+                : $"Courier accepted the return haul to {DestinationOf(leg).Label}") +
+                (HasHaulExtraPickups ? $", picking up {ExtraPickupsText()} on the way." : "."),
             _ => $"Courier accepted the collection from {collection!.Source.Label}.",
         };
         Save();

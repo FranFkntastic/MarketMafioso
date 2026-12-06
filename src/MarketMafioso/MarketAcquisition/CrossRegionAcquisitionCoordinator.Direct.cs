@@ -361,8 +361,10 @@ public sealed partial class CrossRegionAcquisitionCoordinator
     /// still take. Planned per variant: an any-quality line asks for its NQ and HQ units separately and, once part of
     /// it stays, is collected as one line per variant so the other variant is never taken in its place. Retainer stock
     /// is kept first (it is already home), then bag stock. Asked once, and only before anything of the source moved.
+    /// <paramref name="arriving"/> is what reaches the homes before this source would (a haul it is folded into): it
+    /// counts as delivered, as it would once that haul completed.
     /// </summary>
-    private void KeepCountedStockAtHome(CrossRegionCollection collection)
+    private void KeepCountedStockAtHome(CrossRegionCollection collection, IReadOnlyList<CrossRegionManifestLine>? arriving = null)
     {
         if (collection.HomeChecked)
             return;
@@ -381,7 +383,7 @@ public sealed partial class CrossRegionAcquisitionCoordinator
             .GroupBy(unit => (unit.ItemId, unit.IsHq))
             .Select(group => new CrossRegionManifestLine(group.Key.ItemId, group.First().ItemName, group.Key.IsHq, group.Max(unit => unit.Quantity)))
             .ToList();
-        var delivered = collection == session.ShopperCounted ? [] : DeliveredItems();
+        var delivered = collection == session.ShopperCounted ? [] : MergeByVariant(DeliveredItems().Concat(arriving ?? []));
         if (consignment.Count == 0 || PlanArrival(consignment, delivered, $"Counted stock on {collection.Source.Label}") is not { } shares)
         {
             Save();
@@ -508,12 +510,16 @@ public sealed partial class CrossRegionAcquisitionCoordinator
         var destinations = JoinAnd(routes.Select(route => route.Destination.Label));
         var lines = string.Join("; ", routes.Select(route => (routes.Count > 1 ? $"{route.Destination.Label}: " : string.Empty) +
             string.Join(", ", route.Items.Select(item => $"{item.Quantity} {item.ItemName}{(item.IsHq ? " HQ" : string.Empty)} → {item.RetainerName ?? $"retainer {item.RetainerId}"}"))));
+        var pickups = leg == CourierLeg.Haul && HasHaulExtraPickups
+            ? $" Its pickups from {JoinAnd(session.HaulExtraPickups!.Select(pickup => pickup.Source.Label))} are dropped and collected after it."
+            : string.Empty;
         log($"{code}: Quartermaster refused delivering {LegNoun(leg)} straight to {destinations} ({lines}): " +
-            $"{detail} Nothing moved; {(multi ? "the whole haul" : "it")} goes to {primary.Label} instead.", null);
+            $"{detail} Nothing moved; {(multi ? "the whole haul" : "it")} goes to {primary.Label} instead.{pickups}", null);
         if (leg == CourierLeg.Haul)
         {
             session.HaulDirect = null;
             session.HaulMultiDropoff = null;
+            session.HaulExtraPickups = null;
             session.HaulAttempt++;
             session.HaulRequestId = CrossRegionAcquisitionSession.HaulRequestIdFor(session.SessionId, session.HaulAttempt, session.CycleNumber);
             session.HaulRunId = null;
@@ -534,11 +540,15 @@ public sealed partial class CrossRegionAcquisitionCoordinator
         Save();
     }
 
-    /// <summary>Where a failed direct leg's goods may be, for its failure message.</summary>
-    private string DirectFailureNote(CourierLeg leg) => DirectRoutesOf(leg) is { Count: > 0 } routes
+    /// <summary>Where a failed direct leg's goods (and a haul's picked-up counted stock) may be, for its failure message.</summary>
+    private string DirectFailureNote(CourierLeg leg) => (DirectRoutesOf(leg) is { Count: > 0 } routes
         ? $" Delivered goods may already be in {JoinAnd(routes.Select(route => route.Destination.CharacterName))}'s bags or retainers" +
           (leg == CourierLeg.Haul && session.HaulMultiDropoff is { PrimaryItems.Count: > 0 } ? $", or {session.Primary?.CharacterName}'s bags." : ".")
-        : string.Empty;
+        : string.Empty) +
+        (leg == CourierLeg.Haul && HasHaulExtraPickups
+            ? $" Counted stock picked up on the way may still be with {JoinAnd(session.HaulExtraPickups!.Select(pickup => pickup.Source.CharacterName))}, " +
+              $"in the courier's custody, or in {session.Primary?.CharacterName}'s bags."
+            : string.Empty);
 
     // ---- What reached the homes directly ------------------------------------------------------
 

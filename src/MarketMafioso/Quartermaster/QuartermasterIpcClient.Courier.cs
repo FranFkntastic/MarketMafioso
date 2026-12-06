@@ -247,6 +247,12 @@ public sealed partial class QuartermasterIpcClient : IQuartermasterCourierClient
                      delivery.Destination.LocalContentId == request.Source.LocalContentId ||
                      delivery.Items.IsDefaultOrEmpty || delivery.Items.Any(item => item.ItemId == 0 || item.Quantity <= 0)) is not null)
             error = "Each extra courier drop-off needs a known destination other than the source and items with positive quantities.";
+        else if (request.ExtraPickups?.FirstOrDefault(pickup =>
+                     pickup.Source.LocalContentId == 0 || pickup.Source.HomeWorldId == 0 ||
+                     pickup.Source.LocalContentId == request.Source.LocalContentId ||
+                     pickup.Source.LocalContentId == request.Destination.LocalContentId ||
+                     pickup.Items.IsDefaultOrEmpty || pickup.Items.Any(item => item.ItemId == 0 || item.Quantity <= 0)) is not null)
+            error = "Each extra courier pickup needs a known source other than the request's source and destination and items with positive quantities.";
         return error.Length == 0;
     }
 
@@ -270,6 +276,15 @@ public sealed partial class QuartermasterIpcClient : IQuartermasterCourierClient
                 Items = ToCourierWire(delivery.Items),
             }).ToList()
             : null,
+        // Null (omitted) unless there is at least one pickup, so a request without extra pickups is unchanged.
+        ExtraPickups = request.ExtraPickups is { Count: > 0 } pickups
+            ? pickups.Select(pickup => new QuartermasterCourierTransferPickupWire
+            {
+                Source = ToCourierWire(pickup.Source),
+                Items = ToCourierWire(pickup.Items),
+                SourceRetainerIds = pickup.SourceRetainerIds is { Count: > 0 } retainers ? retainers.ToList() : null,
+            }).ToList()
+            : null,
     };
 
     private static List<QuartermasterCourierItemWire> ToCourierWire(ImmutableArray<QuartermasterCourierItem> items) =>
@@ -280,6 +295,7 @@ public sealed partial class QuartermasterIpcClient : IQuartermasterCourierClient
             IsHq = item.IsHq,
             Quantity = item.Quantity,
             RetainerId = item.RetainerId,
+            FromRetainers = item.FromRetainers,
         }).ToList();
 
     private static QuartermasterCourierCharacterWire ToCourierWire(QuartermasterCourierCharacter character) => new()
@@ -331,7 +347,7 @@ public sealed partial class QuartermasterIpcClient : IQuartermasterCourierClient
                     : null)
             : null;
         status = new QuartermasterCourierStatus(wire.ProviderInstanceId ?? string.Empty, loggedIn, carrier, bridge, roster, run,
-            wire.SupportsMultiDropoff == true);
+            wire.SupportsMultiDropoff == true, wire.SupportsExtraPickups == true);
         return true;
     }
 

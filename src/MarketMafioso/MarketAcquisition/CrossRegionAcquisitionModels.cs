@@ -161,6 +161,13 @@ public sealed class CrossRegionAcquisitionSession
     /// id) when Quartermaster refuses it for a destination; null on sessions persisted before multi-dropoff.
     /// </summary>
     public CrossRegionMultiDropoff? HaulMultiDropoff { get; set; }
+    /// <summary>
+    /// Set before the final cycle's haul is submitted when Quartermaster reports SupportsExtraPickups: counted stock of
+    /// other roster characters the carrier picks up on the way and delivers to the primary with the haul, instead of a
+    /// collection run per source afterwards. Those collections stay Pending until the haul completes. Dropped (with a
+    /// new request id) when Quartermaster refuses the haul before anything moved; null on sessions persisted before.
+    /// </summary>
+    public List<CrossRegionHaulExtraPickup>? HaulExtraPickups { get; set; }
     /// <summary>Direct deliveries Quartermaster refused before anything moved; those units went to the primary instead.</summary>
     public List<CrossRegionLineOutcome> DirectFallbacks { get; set; } = [];
     /// <summary>Counted stock left where it is because its source is the item's home character.</summary>
@@ -317,6 +324,23 @@ public sealed class CrossRegionMultiDropoff
     public List<CrossRegionManifestLine> PrimaryItems { get; set; } = [];
     /// <summary>One route per other character, in the plan's fill order.</summary>
     public List<CrossRegionDirectRoute> Deliveries { get; set; } = [];
+}
+
+/// <summary>Units of one item variant an extra pickup takes from its source's bags, or (FromRetainers) its retainers.</summary>
+public sealed record CrossRegionPickupLine(uint ItemId, string ItemName, bool IsHq, uint Quantity, bool FromRetainers);
+
+/// <summary>
+/// One collection folded into the return haul as an extra pickup. CollectionIndex is its position in
+/// <see cref="CrossRegionAcquisitionSession.Collections"/>; the haul request is rebuilt from this alone, so a replay
+/// sends the identical payload.
+/// </summary>
+public sealed class CrossRegionHaulExtraPickup
+{
+    public int CollectionIndex { get; set; }
+    public CrossRegionCharacter Source { get; set; } = new(0, 0, string.Empty, string.Empty);
+    public List<CrossRegionPickupLine> Items { get; set; } = [];
+    /// <summary>The only retainers retainer-held items may come from; null allows any.</summary>
+    public List<ulong>? SourceRetainerIds { get; set; }
 }
 
 public sealed record CrossRegionRetrievalItem(uint ItemId, string ItemName, int TargetQuantity, int ShortageQuantity);
